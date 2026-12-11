@@ -5452,8 +5452,25 @@ static void ggml_backend_metalium_get_rows(ggml_backend_metalium_context * ctx, 
         if(index.layout() != tt::tt_metal::Layout::TILE) {
             index = ttnn::tilize_with_zero_padding(index);
         }
-        index = ttnn::repeat(index, ttnn::Shape({1, 1, width, 1}));
-        ttnn::Tensor gathered = ttnn::gather(table, -1, index, /*sparse_grad*/ false, std::nullopt);
+        // the ids repeated over W a slice of planes at a time, within the repeated-id bound (one call where all planes fit)
+        const auto gather_planes = [width](const ttnn::Tensor & t, const ttnn::Tensor & ids) {
+            return ttnn::gather(t, -1, ttnn::repeat(ids, ttnn::Shape({1, 1, width, 1})), /*sparse_grad*/ false, std::nullopt);
+        };
+        const uint32_t rows = (uint32_t) source->ne[1];
+        const uint32_t slice = (uint32_t) ggml_metalium_wide_gather_planes_per_slice(width, picks, planes);
+        ttnn::Tensor gathered;
+        if(slice == planes) {
+            gathered = gather_planes(table, index);
+        } else {
+            std::vector<ttnn::Tensor> parts;
+            const std::array<uint32_t, 4> step = {1, 1, 1, 1};
+            for(uint32_t first = 0; first < planes; first += slice) {
+                const uint32_t last = std::min(planes, first + slice);
+                const std::array<uint32_t, 4> begin = {0, first, 0, 0}, table_end = {1, last, width, rows}, index_end = {1, last, 1, picks};
+                parts.push_back(gather_planes(ttnn::slice(table, begin, table_end, step), ttnn::slice(index, begin, index_end, step)));
+            }
+            gathered = ttnn::concat(parts, 1);
+        }
         gathered = ttnn::transpose(gathered, -2, -1);
         ggml_metalium_store_tensor(dst_meta, reshape_tt_tensor_into_ggml(gathered, dst));
         return;
