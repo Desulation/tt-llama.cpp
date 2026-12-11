@@ -4,6 +4,7 @@
 
 #include "policy-ops.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -710,7 +711,17 @@ inline const char * ggml_metalium_grouped_gather_refusal(
 // GET_ROWS of an F32 multi-column table [W, R, T2, T3] by one id row per plane [n, T2, T3, 1] past the single-core bound of
 // the grouped gather (a relative-position bias: n_kv picks of 2 * extent + 1 rows per token): ttnn::gather along the
 // last axis of the [planes, W, R] transpose with the ids repeated over W, transposed back. The multi-core program's row
-// bound applies to the table rows and the picks; the repeated ids are planes * W * n words of device memory.
+// bound applies to the table rows and the picks; the repeated ids (W * n words a plane) are made a slice of planes at a
+// time within ggml_metalium_wide_gather_max_repeated_ids (ggml_metalium_wide_gather_planes_per_slice).
+constexpr int64_t ggml_metalium_wide_gather_max_repeated_ids = int64_t(1) << 28;   // 1 GiB of UINT32 ids
+
+// The planes a wide gather call takes: all of them where their repeated ids fit the bound, else the most that do (one
+// plane always fits: the refusal holds one plane's ids within the bound).
+inline int64_t ggml_metalium_wide_gather_planes_per_slice(int64_t width, int64_t picks, int64_t planes)
+{
+    return std::clamp<int64_t>(ggml_metalium_wide_gather_max_repeated_ids / (width * picks), 1, planes);
+}
+
 inline const char * ggml_metalium_wide_gather_refusal(
     const ggml_metalium_router_policy & policy, const ggml_tensor * source, const ggml_tensor * index)
 {
@@ -737,9 +748,8 @@ inline const char * ggml_metalium_wide_gather_refusal(
     if (source->ne[1] > ggml_metalium_gather_multi_core_max_rows || index->ne[0] > ggml_metalium_gather_multi_core_max_rows) {
         return "the table row or the index is past the widest row ttnn::gather's multi-core program ran (2^19)";
     }
-    constexpr int64_t max_repeated_ids = int64_t(1) << 28;   // 1 GiB of UINT32 ids
-    if (source->ne[0] * index->ne[0] * index->ne[1] * index->ne[2] > max_repeated_ids) {
-        return "the ids repeated over the table width pass 1 GiB";
+    if (source->ne[0] * index->ne[0] > ggml_metalium_wide_gather_max_repeated_ids) {
+        return "one plane's ids repeated over the table width pass 1 GiB";
     }
     return nullptr;
 }
