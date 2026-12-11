@@ -10039,6 +10039,10 @@ struct metalium_trace_dispatch {
     // What the activation-release schedule unbound during this capture pass and the pass did not free, with what each held:
     // a completed capture keeps them alive for its replays; an abandoned one gives them back to their nodes.
     std::vector<std::tuple<ggml_tensor*, std::shared_ptr<ttnn::Tensor>, std::shared_ptr<ttnn::Tensor>>> released;
+    // What an eager pass of a traced key holds in L1 until its end, as a capture holds it (hold_warmup_l1); off for the rest of
+    // the pass once an op failed beside it (give_back_warmup_l1)
+    std::vector<std::shared_ptr<ttnn::Tensor>> warmup_l1_held;
+    bool warmup_l1_given_back = false;
     // Results of this graph that a node outside it reads: a release of one is held, never freed by a capture.
     std::unordered_set<const ggml_tensor*> read_outside;
     // Releases an eager pass with the log on makes that a capture pass makes too: results the schedule frees after their last
@@ -10792,6 +10796,7 @@ struct metalium_trace_dispatch {
             && allocated_here(meta->tensor) && allocated_here(meta->row_folded);
         if(!temporary) {
             hold_released(tensor);
+            hold_warmup_l1(tensor);
             if(capture_releases.count(tensor) != 0) {
                 const uint64_t counted_before = allocation_log.released_bytes;
                 count_held(meta->tensor);
@@ -11347,6 +11352,32 @@ struct metalium_trace_dispatch {
         if(!capturing || tensor->extra == nullptr) return;
         const ggml_tensor_extra_metalium * meta = (const ggml_tensor_extra_metalium *)tensor->extra;
         if(meta->tensor != nullptr || meta->row_folded != nullptr) released.emplace_back(tensor, meta->tensor, meta->row_folded);
+    }
+
+    // An eager pass of a key that may capture keeps the L1 results it releases to its end, as the capture does (hold_released), so an
+    // op that plans from the lowest live L1 address (moe_compute's expert rows) builds the program the capture loads. =0 turns it off.
+    void hold_warmup_l1(ggml_tensor* tensor) {
+        static const bool on = ggml_metalium_env_flag("GGML_METALIUM_TRACE_WARMUP_L1_HOLD", true);
+        if(!on || capturing || !active || state == nullptr || state->capture_refused || warmup_l1_given_back ||
+           tensor->extra == nullptr) return;
+        const ggml_tensor_extra_metalium * meta = (const ggml_tensor_extra_metalium *)tensor->extra;
+        for(const std::shared_ptr<ttnn::Tensor> * t : {&meta->tensor, &meta->row_folded}) {
+            if(*t != nullptr && (*t)->storage_type() == ttnn::StorageType::DEVICE && (*t)->is_allocated() &&
+               (*t)->memory_config().buffer_type() == tt::tt_metal::BufferType::L1) {
+                warmup_l1_held.push_back(*t);
+            }
+        }
+    }
+
+    // An op of an eager pass failed while the pass held L1 results: they go and the pass holds no more, so the op is tried again
+    // over the L1 an eager pass had before the hold. true: give the op another try.
+    bool give_back_warmup_l1(const ggml_tensor * node, const std::exception & e) {
+        if(capturing || warmup_l1_held.empty()) return false;
+        metalium_log(GGML_LOG_LEVEL_WARN, "Metalium trace: node '{}' failed beside {} L1 results held to the end of the eager pass; "
+            "they are given back for the rest of the pass: {}", node->name, warmup_l1_held.size(), e.what());
+        warmup_l1_held.clear();
+        warmup_l1_given_back = true;
+        return true;
     }
 
     // A capture pass charges each computed node's result against the test budget; past it the pass fails the way the allocator
@@ -12510,6 +12541,7 @@ struct metalium_trace_dispatch {
     bool finish() {
         // Tracing off or an ineligible stateful graph: nothing to settle.
         if(!active) return true;
+        warmup_l1_held.clear();
         if(verifying) {
             runtime->trace_state = nullptr;
             verify_report();
@@ -14267,6 +14299,9 @@ static enum ggml_status ggml_backend_metalium_graph_compute_pass(ggml_backend_t 
                 if(trace.capturing) {
                     trace.note_capture_fault(i);
                     throw;   // the capture pass is undone and tried again or abandoned by the caller
+                }
+                if(trace.give_back_warmup_l1(node, e)) {
+                    continue;
                 }
                 if(!trace.recover_eager_oom(e, pass_graph, node, i, round)) {
                     throw;
