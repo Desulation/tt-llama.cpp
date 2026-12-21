@@ -8118,6 +8118,90 @@ struct test_depth_mix : public test_case {
     }
 };
 
+// Inkling 2's depth mix over a prompt chunk: k [W, T] states as [W, 1, T] rows concatenated, RMS-normed, scored by nq
+// learned queries, softmaxed over the states and mixed (the depth_mix_rows program), then read as the model reads it.
+// readers: 0 RESHAPE to [W, T]; 1 a CONT(VIEW) per query; 2 three CONT(VIEW)s of row 0; 3 read whole (refused);
+// 4 RESHAPE, then a CONT(VIEW) of its tokens 1... mixed: one state is a SWIGLU, held FLOAT32 beside BFLOAT16 leaves.
+struct test_depth_mix_rows : public test_case {
+    const int64_t k;
+    const int64_t nq;
+    const int64_t n_tokens;
+    const int64_t width;
+    const int readers;
+    const bool mixed;
+    std::vector<ggml_tensor *> outs;
+
+    test_depth_mix_rows(int64_t k = 3, int64_t nq = 1, int64_t n_tokens = 32, int64_t width = 2304, int readers = 0,
+                        bool mixed = false)
+        : k(k), nq(nq), n_tokens(n_tokens), width(width), readers(readers), mixed(mixed) {}
+
+    std::string vars() override { return VARS_TO_STR6(k, nq, n_tokens, width, readers, mixed); }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "DEPTH_MIX_ROWS";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return outs; }
+
+    // 16 states of 4096 channels: the per-op chain's BFLOAT16 steps alone come to 1.2e-3
+    double max_nmse_err() override { return k == 16 && width == 4096 ? 3e-3 : 1e-3; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        outs.clear();
+        // mix() in src/models/inkling2.cpp
+        ggml_tensor * cur = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, n_tokens);
+        ggml_set_name(cur, "cur");
+        ggml_tensor * states = ggml_reshape_3d(ctx, cur, width, 1, n_tokens);
+        for (int64_t i = 1; i < k; ++i) {
+            ggml_tensor * block;
+            if (mixed && i == 1) {
+                ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, n_tokens);
+                ggml_set_name(a, "gate");
+                ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, n_tokens);
+                ggml_set_name(b, "up");
+                block = ggml_swiglu_split(ctx, a, b);
+            } else {
+                block = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, n_tokens);
+                ggml_set_name(block, "block");
+            }
+            states = ggml_concat(ctx, ggml_reshape_3d(ctx, block, width, 1, n_tokens), states, 1);
+        }
+        states = ggml_rms_norm(ctx, states, 1e-6f);
+        ggml_tensor * query = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, nq);
+        ggml_set_name(query, "query");
+        ggml_tensor * queries = ggml_repeat(ctx, query, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, width, nq, n_tokens));
+        ggml_tensor * scores = ggml_mul_mat(ctx, states, queries);
+        scores = ggml_soft_max_ext(ctx, scores, nullptr, 1.0f/sqrtf((float) width), 0.0f);
+        ggml_tensor * out = ggml_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, states)), scores);
+        ggml_set_name(out, "out");
+
+        // the readers, as the model's attention, FFN, output and loop message mixes read the result
+        auto row = [&](int64_t j) {
+            return ggml_cont(ctx, ggml_view_2d(ctx, out, width, n_tokens, out->nb[2], j*out->nb[1]));
+        };
+        switch (readers) {
+            case 0: outs.push_back(ggml_reshape_2d(ctx, out, width, n_tokens)); break;
+            case 1: for (int64_t j = 0; j < nq; ++j) { outs.push_back(row(j)); } break;
+            case 2: for (int i = 0; i < 3; ++i) { outs.push_back(row(0)); } break;
+            case 3: outs.push_back(ggml_scale(ctx, out, 1.0f)); break;
+            default: {
+                ggml_tensor * r = ggml_reshape_2d(ctx, out, width, n_tokens);
+                outs.push_back(r);
+                outs.push_back(ggml_cont(ctx, ggml_view_2d(ctx, r, width, n_tokens - 1, r->nb[1], r->nb[1])));
+                return outs.back();
+            }
+        }
+        ggml_tensor * sum = outs[0];
+        for (size_t i = 1; i < outs.size(); ++i) {
+            sum = ggml_add(ctx, sum, outs[i]);
+        }
+        return sum;
+    }
+};
+
 // Inkling 2's loop-controller gate input: two one-row RMS norms concatenated along the row.
 struct test_norm_concat : public test_case {
     const int64_t width;
@@ -13696,6 +13780,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_depth_mix(type_q, k, nq, 2304));
         }
         test_cases.emplace_back(new test_depth_mix(type_q, 3, 2, 256));
+    }
+    // (k, nq, T, W, readers, mixed): the design's list; the loop passes' three SWA readers; one reader of row 0; a RESHAPE
+    // read through a view; FLOAT32 beside BFLOAT16 states; pass 2 in query groups; the widest W; more blocks than cores;
+    // the result read whole (refused); more blocks than cores with a partial query group; every limit at once
+    for (auto [k, nq, t, w, readers, mixed] : std::vector<std::tuple<int64_t, int64_t, int64_t, int64_t, int, bool>>{
+             {2, 1, 2, 2304, 0, false},   {3, 3, 31, 2304, 1, false},   {5, 1, 32, 2304, 0, false},
+             {4, 1, 33, 2304, 0, false},  {2, 4, 512, 2304, 1, false},  {5, 1, 512, 2304, 0, false},
+             {16, 1, 64, 2304, 0, false}, {3, 32, 64, 2304, 1, false},  {3, 2, 37, 256, 1, false},
+             {5, 1, 512, 2304, 2, false}, {3, 1, 33, 2304, 1, false},   {3, 1, 33, 2304, 4, false},
+             {4, 1, 65, 2304, 0, true},   {3, 3, 64, 2304, 1, true},    {16, 8, 40, 2304, 1, false},
+             {3, 32, 33, 4096, 1, false}, {2, 1, 2081, 2304, 0, false}, {3, 1, 64, 2304, 3, false},
+             {3, 32, 2081, 256, 1, false}, {16, 32, 40, 4096, 2, false}}) {
+        test_cases.emplace_back(new test_depth_mix_rows(k, nq, t, w, readers, mixed));
     }
     test_cases.emplace_back(new test_head_clip(128, 24, 2, true));
     test_cases.emplace_back(new test_head_clip(16, 24, 2, true));

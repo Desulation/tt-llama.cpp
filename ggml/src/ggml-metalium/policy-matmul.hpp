@@ -1249,6 +1249,17 @@ inline bool ggml_metalium_depth_mix_inplace_admits(
         reason != nullptr ? reason : &unused);
 }
 
+inline bool ggml_metalium_depth_mix_rows_admits(
+        ggml_metalium_arch_switch switch_setting,
+        const ggml_metalium_admission & admission,
+        const char ** reason)
+{
+    const char * unused = nullptr;
+    return ggml_metalium_arch_switch_admits(switch_setting, ggml_metalium_arch_path::depth_mix_rows, admission,
+        "the prompt-chunk depth mix program is switched off (GGML_METALIUM_DEPTH_MIX_ROWS=0)",
+        reason != nullptr ? reason : &unused);
+}
+
 inline bool ggml_metalium_norm_narrow_handoff_admits(
         ggml_metalium_arch_switch switch_setting,
         const ggml_metalium_admission & admission,
