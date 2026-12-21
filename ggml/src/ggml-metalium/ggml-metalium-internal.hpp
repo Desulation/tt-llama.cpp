@@ -260,6 +260,8 @@ struct ggml_tensor_extra_metalium {
     std::shared_ptr<ggml_metalium_slot_rows> slot_rows;
 
     std::shared_ptr<ggml_metalium_group_rows> group_rows;
+    // A depth mix whose every reader's rows its lowering wrote (depth_mix_rows): the node itself holds no tensor.
+    bool readers_hold_rows = false;
     bool groups_bias_added = false;
     bool decode_bias_added = false;
     bool expert_slab = false;

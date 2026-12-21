@@ -3480,6 +3480,7 @@ void ggml_metalium_store_tensor(ggml_tensor_extra_metalium* meta, ttnn::Tensor v
     meta->row_folded.reset();
     meta->slot_rows.reset();
     meta->group_rows.reset();
+    meta->readers_hold_rows = false;
     meta->expert_slab = false;
     meta->l1_handoff.reset();
     meta->l1_handoff_copies.clear();
@@ -3507,6 +3508,7 @@ void ggml_metalium_store_tensor(ggml_tensor_extra_metalium* meta, std::shared_pt
     meta->row_folded.reset();
     meta->slot_rows.reset();
     meta->group_rows.reset();
+    meta->readers_hold_rows = false;
     meta->expert_slab = false;
     meta->l1_handoff.reset();
     meta->l1_handoff_copies.clear();
@@ -3547,6 +3549,7 @@ void ggml_metalium_store_handoff(const ggml_backend_metalium_context * ctx, cons
     meta->row_folded.reset();
     meta->slot_rows.reset();
     meta->group_rows.reset();
+    meta->readers_hold_rows = false;
     meta->expert_slab = false;
     meta->expert_stack.reset();
     meta->heads_major.reset();
@@ -9187,6 +9190,7 @@ void ggml_metalium_attn_heads_rope(ggml_backend_metalium_context * ctx, const gg
     meta->row_folded.reset();
     meta->slot_rows.reset();
     meta->group_rows.reset();
+    meta->readers_hold_rows = false;
     meta->expert_slab = false;
     meta->l1_handoff.reset();
     meta->l1_handoff_copies.clear();
@@ -14176,6 +14180,7 @@ static enum ggml_status ggml_backend_metalium_graph_compute_pass(ggml_backend_t 
         // ggml node, so skip the canonical post-checks. So does a SET_ROWS the row scatter ran (it wrote its destination's
         // storage), the pair rows a MUL_MAT_ID hands its moe_combine_rows root (`slot_rows`) and the GLU results in the groups'
         // order of moe_glu_groups (`group_rows`).
+        // So does a depth mix that wrote its readers' rows and holds nothing itself (readers_hold_rows).
         // A RoPE held head-major alone (attn_heads_rope) is [1, H, T, D], its q permute's shape.
         const bool heads_major = meta->heads_major != nullptr && meta->tensor == nullptr;
         if(heads_major) {
@@ -14189,7 +14194,8 @@ static enum ggml_status ggml_backend_metalium_graph_compute_pass(ggml_backend_t 
                         ttnn::Shape({1, 1, (uint32_t) node->ne[2], (uint32_t) (node->ne[0] * node->ne[1])}));
         }
         if(!heads_major && !streams_rows && !meta->is_row_folded() && metalium_kv_state(node) == nullptr &&
-           !(node->op == GGML_OP_SET_ROWS && meta->tensor == nullptr) && meta->slot_rows == nullptr && meta->group_rows == nullptr) {
+           !(node->op == GGML_OP_SET_ROWS && meta->tensor == nullptr) && meta->slot_rows == nullptr && meta->group_rows == nullptr &&
+           !(meta->readers_hold_rows && meta->tensor == nullptr)) {
             GGML_ASSERT(meta->tensor != NULL);
             GGML_ASSERT(meta->tensor->storage_type() == ttnn::StorageType::DEVICE);
             if(meta->memory_config.has_value() && meta->tensor->memory_config() != *meta->memory_config) {
@@ -14200,7 +14206,8 @@ static enum ggml_status ggml_backend_metalium_graph_compute_pass(ggml_backend_t 
             // A result held as rows (row_held) is not in the node's shape: an SSM_SCAN result is [1, 1, T * B + B * d_state, d_inner],
             // ggml's flat order folded, or its T * B y rows alone where the fused lowering wrote the state into the store in place
             // (state_in_store); a GATED_DELTA_NET result is its rows of S rotated (ggml_metalium_gdn_held_layout), or its output rows
-            // alone where the fused step wrote the state into the store. A prefix-stored ARGSORT holds its k ids, not the node's shape.
+            // alone where the fused step wrote the state into the store; a depth mix of one query (depth_mix_rows) is its [T, W]
+            // rows. A prefix-stored ARGSORT holds its k ids, not the node's shape.
             // The row counts read the node's sources, so they are taken only for a row-held result.
             bool row_held = false;
             if(meta->row_held && node->op == GGML_OP_GATED_DELTA_NET) {
@@ -14208,6 +14215,9 @@ static enum ggml_status ggml_backend_metalium_graph_compute_pass(ggml_backend_t 
                 const int64_t rows = meta->state_in_store ? held.rotation : held.rows;
                 row_held = meta->held_rotation == (meta->state_in_store ? 0 : held.rotation) &&
                     meta->tensor->logical_shape() == ttnn::Shape({1, 1, (uint32_t) rows, (uint32_t) held.width});
+            } else if(meta->row_held && node->op == GGML_OP_MUL_MAT) {
+                row_held = node->ne[1] == 1 && meta->held_rotation == 0 &&
+                    meta->tensor->logical_shape() == ttnn::Shape({1, 1, (uint32_t) node->ne[2], (uint32_t) node->ne[0]});
             } else if(meta->row_held) {
                 row_held = meta->tensor->logical_shape() == ttnn::Shape({1, 1,
                     (uint32_t) (meta->state_in_store ? ggml_nelements(node->src[1]) / ggml_metalium_ssm_scan_result_width(node)

@@ -23,6 +23,7 @@
 #include "mm_probe.hpp"
 #include "ctrl_tail.hpp"
 #include "depth_mix.hpp"
+#include "depth_mix_rows.hpp"
 #include "depth-mix.hpp"
 #include "norm_concat.hpp"
 #include "ctrl_gate.hpp"
@@ -37,6 +38,7 @@
 #include <chrono>
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -57,6 +59,7 @@
 #include <ttnn/operations/core/to_layout/to_layout_op.hpp>
 #include <ttnn/operations/core/to_memory_config/to_memory_config_op.hpp>
 #include <ttnn/operations/data_movement/reshape_view/reshape.hpp>
+#include <ttnn/operations/data_movement/clone/clone.hpp>
 #include <ttnn/operations/data_movement/concat/concat.hpp>
 #include <ttnn/operations/data_movement/untilize/untilize.hpp>
 #include <ttnn/operations/eltwise/binary/binary.hpp>
@@ -3619,6 +3622,144 @@ private:
         }
         metalium_log_once(fmt::format("depth_mix: one program, {} states x {} queries of {}", k, nq, W));
         ggml_metalium_store_tensor(meta, reshape_tt_tensor_into_ggml(ttggml::depth_mix(x, q, site.scale, site.eps, out_dtype), site.root));
+        return true;
+    }
+};
+
+// GGML_METALIUM_DEPTH_MIX_ROWS, tri-state: unset takes the device's verdict of the depth_mix_rows path, 1 runs a prompt
+// chunk's depth mix as one depth_mix_rows program, 0 runs the op chain.
+static const ggml_metalium_arch_switch g_depth_mix_rows_switch = ggml_metalium_env_switch("GGML_METALIUM_DEPTH_MIX_ROWS");
+
+// A depth mix over a prompt chunk (depth-mix.hpp, ggml_metalium_match_depth_mix_rows) as one depth_mix_rows program
+// (depth_mix_rows.hpp): the CONCAT chain, the norm, the REPEAT, both products, the softmax and the transpose copy are
+// inert, and the padded [W, nq, T] result is never made. Each CONT(VIEW) reader of a query's rows gets the program's
+// [T, W] output for that query, a second reader of the query a copy (root writes: no two nodes share a buffer). RESHAPE
+// readers (one query) read the output through the mix node, which holds it as rows (row_held, view-realize.cpp).
+class DepthMixRowsLowering final : public FusionLoweringBase {
+public:
+    using Site = ggml_metalium_depth_mix_rows_site;
+
+    std::string_view name() const override { return "depth_mix_rows"; }
+    std::optional<FusionCandidate> matchFusion(ggml_tensor * node, const FusionFacts & facts,
+                                               MetaliumFusionSites & sites) const override {
+        GGML_UNUSED(sites);
+        const std::optional<Site> site = match(node, facts);
+        if (!site) {
+            return std::nullopt;
+        }
+        FusionCandidate candidate;
+        candidate.kill_requests = site->kill;
+        candidate.internal_kill_requests = site->internal;
+        for (const auto & [cont, j] : site->conts) {
+            GGML_UNUSED(j);
+            candidate.root_writes.push_back(cont);
+        }
+        candidate.root_reads = site->states;
+        candidate.root_reads.push_back(site->q);
+        return candidate;
+    }
+    bool bindFusion(ggml_tensor * node, const FusionFacts & facts, MetaliumFusionSites & sites) const override {
+        std::optional<Site> site = match(node, facts);
+        if (!site) {
+            return false;
+        }
+        sites.bind<Site>(node, std::move(*site));
+        return true;
+    }
+    bool lowerFusion(ggml_backend_metalium_context * ctx, ggml_tensor * node, MetaliumFusionSites & sites) const override {
+        const Site * site = sites.find<Site>(node);
+        return site != nullptr && apply(ctx, *site);
+    }
+
+private:
+    static std::optional<Site> match(ggml_tensor * node, const FusionFacts & facts) {
+        if (facts.admission == nullptr ||
+            !ggml_metalium_depth_mix_rows_admits(g_depth_mix_rows_switch, *facts.admission, nullptr)) {
+            return std::nullopt;
+        }
+        const auto uses = [&](const ggml_tensor * t) { return facts.readers(t); };
+        const auto readers_of = [&](const ggml_tensor * t) { return facts.readers_of(t); };
+        return ggml_metalium_match_depth_mix_rows(node, uses, readers_of);
+    }
+
+    // t as the program's operand: [1, 1, rows, W] 32 x 32 tiles, DRAM interleaved, FLOAT32 or BFLOAT16
+    static ttnn::Tensor operand(const ggml_tensor * t, uint32_t rows, uint32_t W) {
+        using tt::tt_metal::DataType;
+        using tt::tt_metal::Layout;
+        ttnn::Tensor x = ttnn::reshape(*realize_ggml_view(t), ttnn::Shape({1, 1, rows, W}));
+        if (x.layout() == Layout::TILE && (x.tensor_spec().tile().get_height() != tt::constants::TILE_HEIGHT ||
+                                           x.tensor_spec().tile().get_width() != tt::constants::TILE_WIDTH)) {
+            x = ttnn::to_layout(x, Layout::ROW_MAJOR);
+        }
+        if (x.layout() != Layout::TILE) {
+            x = ttnn::to_layout(x, Layout::TILE);
+        }
+        if (x.is_sharded() || x.buffer() == nullptr || !x.buffer()->is_dram()) {
+            x = ttnn::to_memory_config(x, ttnn::DRAM_MEMORY_CONFIG);
+        }
+        if (x.dtype() == DataType::BFLOAT8_B || x.dtype() == DataType::BFLOAT4_B) {
+            x = ttnn::typecast(x, DataType::BFLOAT16);
+        } else if (x.dtype() != DataType::FLOAT32 && x.dtype() != DataType::BFLOAT16) {
+            x = ttnn::typecast(x, DataType::FLOAT32);
+        }
+        return x;
+    }
+
+    static const char * dtype_name(tt::tt_metal::DataType d) {
+        return d == tt::tt_metal::DataType::FLOAT32 ? "FLOAT32" : "BFLOAT16";
+    }
+
+    bool apply(ggml_backend_metalium_context * ctx, const Site & site) const {
+        GGML_METALIUM_OP_SANITY_CHECK(site.root);
+        const uint32_t W = (uint32_t) site.root->ne[0], nq = (uint32_t) site.root->ne[1], T = (uint32_t) site.root->ne[2];
+        const tt::ARCH arch = ctx->device->arch();
+        std::vector<ttnn::Tensor> states;
+        std::string dtypes;
+        for (const ggml_tensor * t : site.states) {
+            states.push_back(operand(t, T, W));
+            dtypes += fmt::format("{}{}", dtypes.empty() ? "" : ", ", dtype_name(states.back().dtype()));
+        }
+        const ttnn::Tensor q = operand(site.q, nq, W);
+        if (const char * refusal = ttggml::depth_mix_rows_operand_refusal(states, q)) {
+            GGML_ABORT("depth_mix_rows: %s", refusal);
+        }
+        tt::tt_metal::DataType out_dtype = ggml2tt_type_for_tensor(site.root, arch);
+        if (out_dtype != tt::tt_metal::DataType::BFLOAT16) {
+            out_dtype = tt::tt_metal::DataType::FLOAT32;
+        }
+        std::vector<ttnn::Tensor> outs = ttggml::depth_mix_rows(states, q, site.scale, site.eps, out_dtype);
+        ctx->dev_ctx->admission.mark_taken(ggml_metalium_arch_path::depth_mix_rows);
+
+        std::vector<bool> handed(nq, false);   // outs[j] is some node's own tensor
+        ggml_tensor_extra_metalium * meta = (ggml_tensor_extra_metalium *) site.root->extra;
+        if (!site.reshapes.empty()) {
+            ggml_metalium_store_tensor(meta, outs[0]);
+            meta->row_held = true;
+            handed[0] = true;
+        } else {
+            meta->tensor.reset();   // a read of the node itself must not find an earlier value
+            meta->row_held = false;
+            meta->readers_hold_rows = true;
+        }
+        meta->held_rotation = 0;
+        size_t copies = 0;
+        for (const auto & [cont, j] : site.conts) {
+            ttnn::Tensor out = outs[j];
+            const tt::tt_metal::DataType want = ggml2tt_type_for_tensor(cont, arch);
+            if (out.dtype() != want) {
+                out = ttnn::typecast(out, want);
+            } else if (handed[j]) {
+                out = ttnn::clone(out, std::nullopt, std::nullopt, std::nullopt);
+                ++copies;
+            } else {
+                handed[j] = true;
+            }
+            ggml_metalium_store_tensor((ggml_tensor_extra_metalium *) cont->extra, reshape_tt_tensor_into_ggml(out, cont));
+        }
+        metalium_log_once(fmt::format(
+            "depth_mix_rows: one program, {} states ({}) x {} queries of {}, up to {} token blocks, {} CONT readers ({} copies), {}",
+            states.size(), dtypes, nq, W, std::bit_ceil((T + 31) / 32), site.conts.size(), copies,
+            site.reshapes.empty() ? "no RESHAPE reader" : fmt::format("held as rows for {} RESHAPE readers", site.reshapes.size())));
         return true;
     }
 };
@@ -10099,6 +10240,7 @@ MetaliumLoweringSet::MetaliumLoweringSet(const ggml_metalium_admission * admissi
     lowerings_.push_back(std::make_unique<CtrlTailLowering>());
     // ahead of the norm fusions that would claim the mix's RMS_NORM and of matmul_transposed_src0
     lowerings_.push_back(std::make_unique<DepthMixLowering>());
+    lowerings_.push_back(std::make_unique<DepthMixRowsLowering>());
     lowerings_.push_back(std::make_unique<HeadsGateLowering>());
     lowerings_.push_back(std::make_unique<SinkFillLowering>());
     // ahead of the fused scan alone, which it takes with the gate around it

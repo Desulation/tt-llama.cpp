@@ -889,6 +889,11 @@ std::shared_ptr<ttnn::Tensor> realize_ggml_view_impl(const ggml_tensor* tensor)
            inner != tensor && inner->op == GGML_OP_MUL_MAT && held != nullptr && held->heads_major != nullptr && held->tensor == nullptr) {
             return std::make_shared<ttnn::Tensor>(reshape_tt_tensor_into_ggml(ttnn::transpose(*held->heads_major, 1, 2), tensor));
         }
+        // a MUL_MAT result held as rows (the prompt-chunk depth mix) read in the rows' own shape: the rows
+        if(const std::shared_ptr<ttnn::Tensor> held = metalium_row_held_rows(inner);
+           held != nullptr && inner != tensor && inner->op == GGML_OP_MUL_MAT && ggml_tt_tensors_shape_equal(tensor, *held)) {
+            return held;
+        }
         auto t = realize_ggml_view(inner);
         if(std::optional<ttnn::Tensor> heads = metalium_head_split_reshape(*t, tensor)) {
             return std::make_shared<ttnn::Tensor>(std::move(*heads));
@@ -953,6 +958,9 @@ std::shared_ptr<ttnn::Tensor> realize_ggml_view_impl(const ggml_tensor* tensor)
         if(metalium_row_held_rows(tensor) != nullptr) {
             GGML_ASSERT(!meta->output_rows_unwritten && "metalium: a flat read of a GDN result whose output rows are unwritten");
             g_held_flat_reads++;
+            if(tensor->op == GGML_OP_MUL_MAT) {
+                metalium_log_once(fmt::format("depth_mix_rows: '{}' read whole: its rows rebuilt in ggml's form", tensor->name));
+            }
             ttnn::Tensor flat = *meta->tensor;
             if(meta->held_rotation != 0) {
                 const uint32_t rows = flat.logical_shape()[2], width = flat.logical_shape()[3];
