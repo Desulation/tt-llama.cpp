@@ -11372,7 +11372,7 @@ struct metalium_trace_dispatch {
     // An op of an eager pass failed while the pass held L1 results: they go and the pass holds no more, so the op is tried again
     // over the L1 an eager pass had before the hold. true: give the op another try.
     bool give_back_warmup_l1(const ggml_tensor * node, const std::exception & e) {
-        if(capturing || warmup_l1_held.empty()) return false;
+        if(capturing || !ggml_metalium_warmup_l1_gives_back(e.what(), warmup_l1_held.size())) return false;
         metalium_log(GGML_LOG_LEVEL_WARN, "Metalium trace: node '{}' failed beside {} L1 results held to the end of the eager pass; "
             "they are given back for the rest of the pass: {}", node->name, warmup_l1_held.size(), e.what());
         warmup_l1_held.clear();
@@ -14290,7 +14290,7 @@ static enum ggml_status ggml_backend_metalium_graph_compute_pass(ggml_backend_t 
         trace.make_room_for_attention(node, i, ctx->device->arch());
         trace.allocation_log.node = (uint32_t) i;   // the node the log's events come at
         const int64_t node_ids_first = ggml_metalium_node_ids_on() ? ttnn::CoreIDs::instance().get_device_operation_id() : 0;
-        for(size_t round = 0; ; round++) {
+        for(size_t round = 0; ; ) {   // counts the eviction recovery's rounds only
             try {
                 const ggml_metalium_op_names_scope op_names;
                 compute_node();
@@ -14306,6 +14306,7 @@ static enum ggml_status ggml_backend_metalium_graph_compute_pass(ggml_backend_t 
                 if(!trace.recover_eager_oom(e, pass_graph, node, i, round)) {
                     throw;
                 }
+                round++;
             }
         }
         if(node->flags & GGML_TENSOR_FLAG_OUTPUT) {
