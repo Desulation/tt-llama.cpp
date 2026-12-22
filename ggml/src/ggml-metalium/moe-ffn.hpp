@@ -4,7 +4,7 @@
 
 // The MoE FFN of a graph, recognised by op structure and shapes (never a tensor or model name), and the two paths that
 // claim it: moe_combine (the weighted k-slot sum as one FP32 weighted sum) and moe_compute (the whole FFN as one
-// ttnn::experimental::moe_compute call, BFLOAT4_B expert weights only). Depends on ggml only, so the no-device test
+// ttnn::experimental::moe_compute call over BFLOAT4_B or GGUF expert weights). Depends on ggml only, so the no-device test
 // can build the graphs it matches.
 
 #include "ggml-impl.h"

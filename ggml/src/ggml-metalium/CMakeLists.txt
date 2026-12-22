@@ -655,7 +655,7 @@ endif()
 message(STATUS "moe_compute SITU activation: ${_ggml_metalium_feature_moe_compute_situ}")
 
 # moe_compute's GGUF expert weight formats (w2_gguf_dtype / w0_w1_gguf_dtype): two arguments ahead of the SITU betas.
-# The op is still called over BFLOAT4_B tiles; the call only has to keep its trailing arguments in place.
+# Expert stacks held as Q4_K or Q5_0 records run on the op with them (moe-ffn.hpp ggml_metalium_moe_compute_store_refusal).
 set(_ggml_metalium_feature_moe_compute_gguf_dtypes false)
 if(_ggml_metalium_feature_moe_compute_local_output)
     file(STRINGS "${_tt_metal_moe_compute_types}" _tt_metal_moe_compute_gguf_dtypes REGEX "w0_w1_gguf_dtype")

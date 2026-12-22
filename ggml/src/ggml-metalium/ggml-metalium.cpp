@@ -2204,7 +2204,7 @@ std::optional<ggml_type> ggml_metalium_expert_records(const ggml_tensor * stack)
     if (meta->gguf != nullptr) {
         return meta->gguf->plan->type;
     }
-    if (meta->moe_compute != nullptr && meta->expert_stack == nullptr) {
+    if (ggml_metalium_stack_only_packed(meta)) {
         for (size_t i = 0; i < meta->moe_compute->stacks.size(); ++i) {
             if (meta->moe_compute->stacks[i] == leaf) {
                 return meta->moe_compute->records[i];

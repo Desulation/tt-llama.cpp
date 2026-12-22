@@ -186,6 +186,7 @@
 #include "head_rows.hpp"
 #include "gguf-pack.hpp"
 #include "gguf_linear.hpp"
+#include "moe_compute.hpp"
 #include "tile_rows_scatter.hpp"
 #include "expert_groups.hpp"
 #include "moe-groups-tall.hpp"
@@ -546,6 +547,15 @@ static void metalium_host_parallel(size_t count, size_t grain, Fn fn)
     for (auto & worker : workers) {
         worker.join();
     }
+}
+
+void metalium_host_parallel_each(size_t count, const std::function<void(size_t)> & fn)
+{
+    metalium_host_parallel(count, 1, [&](size_t first, size_t last) {
+        for (size_t i = first; i < last; ++i) {
+            fn(i);
+        }
+    });
 }
 
 // `hosts` on the mesh: the one host tensor on every chip, or one per mesh coordinate in row-major order, split along
@@ -1234,6 +1244,9 @@ void ggml_backend_metalium_buffer_set_tensor_impl(ggml_backend_buffer_t buffer,
         }
     } else if(tensor->view_src == NULL && ggml_is_contiguous(tensor)) {
         GGML_ASSERT(offset + size <= ggml_nbytes(tensor));
+        if(ggml_metalium_stack_only_packed(meta) && ggml_metalium_expert_records(tensor)) {
+            ggml_metalium_moe_compute_restore(meta);   // the records the rest of the leaf is read from
+        }
         switch(ggml_metalium_partial_write_policy(!meta->staged_host_bytes.empty(),
                 ggml_metalium_device_holds_leaf(meta->tensor != nullptr,
                     meta->is_expert_stack() || meta->is_dram_sharded() || meta->is_split_k(), meta->gguf != nullptr), ggtype,
@@ -1928,7 +1941,7 @@ const char * metalium_gguf_readback_refusal(const ggml_tensor_extra_metalium * m
 
 // The GGUF bytes of a weight held as GGUF records: each chip's records read back and unpacked, a split's K pad dropped and
 // its shards joined, TQ1_0 under TQ2_0 encoded back. Exactly the bytes of the last whole upload.
-static std::vector<uint8_t> metalium_gguf_read(const ggml_tensor * tensor) {
+std::vector<uint8_t> metalium_gguf_read(const ggml_tensor * tensor) {
     const auto * meta = static_cast<const ggml_tensor_extra_metalium *>(tensor->extra);
     if(const char * refusal = metalium_gguf_readback_refusal(meta)) {
         GGML_ABORT("metalium: get_tensor of '%s', held as GGUF records: %s", tensor->name, refusal);
@@ -1972,6 +1985,13 @@ static std::vector<uint8_t> metalium_gguf_read(const ggml_tensor * tensor) {
     }
     GGML_ASSERT(image.size() == ggml_nbytes(tensor));
     return image;
+}
+
+void metalium_gguf_upload_stack(ttnn::MeshDevice * device, const ggml_tensor * stack, const void * blocks) {
+    auto * meta = static_cast<ggml_tensor_extra_metalium *>(stack->extra);
+    meta->gguf = std::make_shared<const ttggml::gguf_linear_weight>(ttggml::gguf_linear_upload(
+        device, stack->type, std::vector<const void *>{blocks}, stack->ne[1], stack->ne[0], stack->ne[2], stack->name,
+        static_cast<unsigned>(metalium_upload_threads()), metalium_gguf_collector_share(device), metalium_gguf_prep_split(device)));
 }
 
 void ggml_backend_metalium_buffer_get_tensor_impl(ggml_backend_buffer_t buffer,
@@ -2041,11 +2061,14 @@ void ggml_backend_metalium_buffer_get_tensor_impl(ggml_backend_buffer_t buffer,
     // A block-quantized or index leaf, or a view into one, reads the bytes of its last whole write.
     {
         const ggml_tensor * storage = tensor->view_src != nullptr ? tensor->view_src : tensor;
-        const auto * storage_meta = static_cast<const ggml_tensor_extra_metalium *>(storage->extra);
+        auto * storage_meta = static_cast<ggml_tensor_extra_metalium *>(storage->extra);
         if(storage_meta != nullptr && !storage_meta->set_bytes.empty()) {
             GGML_ASSERT(tensor->view_offs + offset + size <= storage_meta->set_bytes.size());
             memcpy(data, storage_meta->set_bytes.data() + tensor->view_offs + offset, size);
             return;
+        }
+        if(ggml_metalium_stack_only_packed(storage_meta) && ggml_metalium_expert_records(storage)) {
+            ggml_metalium_moe_compute_restore(storage_meta);   // records that live in the layer's moe_compute weights
         }
         // a weights buffer keeps no host copy: the records read back
         if(storage_meta != nullptr && storage_meta->gguf != nullptr) {

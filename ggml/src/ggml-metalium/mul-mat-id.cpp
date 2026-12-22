@@ -1261,7 +1261,7 @@ void ggml_backend_metalium_mul_mat_id(ggml_backend_metalium_context * ctx, struc
     // stack is two BFLOAT16 copies of one expert), which then drops that upload; a trace captured afterwards bakes its address.
     ggml_tensor_extra_metalium * as_meta = (ggml_tensor_extra_metalium *) as->extra;
     GGML_ASSERT(as_meta != nullptr);
-    if(as_meta->expert_stack == nullptr && as_meta->moe_compute != nullptr) {
+    if(ggml_metalium_stack_only_packed(as_meta)) {
         ggml_metalium_moe_compute_restore(as_meta);   // a stack whose tiles live in its layer's moe_compute weights
     }
 #ifdef GGML_METALIUM_HAVE_SPARSE_MATMUL_INDICES

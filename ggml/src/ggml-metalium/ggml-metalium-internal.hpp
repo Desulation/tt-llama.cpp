@@ -203,7 +203,7 @@ struct ggml_metalium_group_rows {
 
 // A MoE layer's expert weights in the layout ttnn::experimental::moe_compute reads (moe_compute.cpp), shared by the leaves
 // of its gate (or gate_up), up and down stacks: W0/W1 from the gate and up stacks with their bias rows, W2 from the down
-// stack with its bias row, both BFLOAT4_B height-sharded over the DRAM banks (on a mesh each chip's own, from its shard of
+// stack with its bias row, both BFLOAT4_B tiles or the stacks' GGUF records, height-sharded over the DRAM banks (on a mesh each chip's own, from its shard of
 // a tensor-parallel split), and the op's expert mapping (every expert on every chip). Built on the layer's first eager
 // moe_compute pass from the stacks' tiles, which then drops the stacks (the packed weights hold every tile of them); a
 // reader of a stack outside the claim gets it back from the packed tiles
@@ -230,6 +230,7 @@ struct ggml_metalium_moe_compute_weights {
     uint32_t all_experts = 0;
     // GGML_METALIUM_MOE_RESTORE_CHECK=1: each chip's packed stack words, to compare with what a give-back rebuilds
     std::vector<std::array<std::vector<uint32_t>, 3>> check_words;
+    std::array<std::vector<uint8_t>, 3> check_bytes;   // the GGUF bytes of a stack packed from records
 };
 
 struct ggml_tensor_extra_metalium {
@@ -776,6 +777,11 @@ ggml_metalium_store ggml_metalium_tensor_store(const ggml_tensor * tensor);
 // The type of the GGUF records that hold an expert stack, on the device or in its layer's packed weights; nullopt: a
 // block-float stack.
 std::optional<ggml_type> ggml_metalium_expert_records(const ggml_tensor * stack);
+// Whether an expert stack lives only in its layer's packed moe_compute weights: the leaf holds no tiles and no records.
+inline bool ggml_metalium_stack_only_packed(const ggml_tensor_extra_metalium * meta)
+{
+    return meta != nullptr && meta->moe_compute != nullptr && meta->expert_stack == nullptr && meta->gguf == nullptr;
+}
 
 ttnn::Tensor reshape_tt_tensor_into_ggml(const ttnn::Tensor& tensor, const struct ggml_tensor * node);
 
@@ -1616,6 +1622,12 @@ void ggml_backend_metalium_buffer_set_tensor_impl(ggml_backend_buffer_t buffer,
 extern std::atomic<uint64_t> g_metalium_readback_device_routes;
 extern std::atomic<uint64_t> g_metalium_readback_page_fallbacks;
 const char * metalium_gguf_readback_refusal(const ggml_tensor_extra_metalium * meta);
+// The GGUF bytes of a weight held as GGUF records, as its last whole upload gave them.
+std::vector<uint8_t> metalium_gguf_read(const ggml_tensor * tensor);
+// An expert stack's GGUF bytes into its records on one chip (meta->gguf), as its first upload placed them.
+void metalium_gguf_upload_stack(ttnn::MeshDevice * device, const ggml_tensor * stack, const void * blocks);
+// fn(i) for i in [0, count) over the host threads of an upload.
+void metalium_host_parallel_each(size_t count, const std::function<void(size_t)> & fn);
 void ggml_backend_metalium_buffer_get_tensor_impl(ggml_backend_buffer_t buffer,
                                                 const ggml_tensor *tensor,
                                                 void *data, size_t offset,
