@@ -15604,6 +15604,7 @@ static void ggml_backend_metalium_device_get_props(ggml_backend_dev_t dev, ggml_
             // the loader only reads the mapping and set_tensor copies it into device memory (buffer_from_host_ptr is false, no host
             // pointer is aliased); true like the discrete cuda, vulkan and metal devices
             .mmap_support = true,
+            .ordered_writes = ctx->ordered_writes,
         },
     };
 }
@@ -16056,6 +16057,11 @@ GGML_BACKEND_API ggml_backend_reg_t ggml_backend_metalium_reg()
             dev_ctx->description = fmt::format("Tenstorrent {} {} mesh [ids: {}]", arch_str, devshape_str, fmt::join(chip_ids, ", "));
         }
         GGML_LOG_INFO("Metalium: %s\n", dev_ctx->description.c_str());
+        dev_ctx->ordered_writes = ggml_metalium_writes_ordered(ggml_metalium_env_flag("GGML_METALIUM_ORDERED_WRITES"),
+            device->shape().mesh_size(), device->num_hw_cqs(), getenv("TT_METAL_SLOW_DISPATCH_MODE") == nullptr);
+        if(dev_ctx->ordered_writes) {
+            GGML_LOG_INFO("Metalium: tensor writes are ordered with the queue, the scheduler does not wait before them\n");
+        }
 
         ggml_backend_dev_t dev = new ggml_backend_device {
             .iface = ggml_backend_metalium_device_interface,

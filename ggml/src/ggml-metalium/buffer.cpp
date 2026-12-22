@@ -896,7 +896,7 @@ uint64_t g_metalium_input_in_place_writes = 0;
 
 // A step input written in place on one chip without a host tilize or a blocking write: the device tensor's pages laid out in a
 // host copy kept per tensor (its tile padding zero, written once), the values placed into it and the copy written without
-// waiting. The copy outlives the write, which the next step's upload finds done (the step synchronizes before it reads back).
+// waiting. The next step may overwrite the copy at once: tt-metal takes its bytes into the queue before the write returns.
 static bool metalium_write_input_pages(const ttnn::Tensor & host, ttnn::Tensor & device, tt::tt_metal::DataType final_type,
                                        tt::tt_metal::Layout final_layout) {
     using tt::tt_metal::DataType;
