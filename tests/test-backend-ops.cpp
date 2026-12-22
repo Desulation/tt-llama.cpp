@@ -1315,6 +1315,8 @@ struct test_case {
     virtual bool run_whole_graph() { return false; }
     virtual std::vector<ggml_tensor *> fusion_test_nodes() { return {}; }
     virtual bool use_weight_context() { return false; }
+    // allocate the leaves that must have a buffer before the support check, as a model's state has
+    virtual void alloc_state(ggml_backend_t backend) { GGML_UNUSED(backend); }
 
     ggml_cgraph * gf = nullptr;
     ggml_cgraph * gb = nullptr;
@@ -1434,6 +1436,8 @@ struct test_case {
             //printf("  %s: skipping\n", op_desc(out).c_str());
             return test_status_t::SKIPPED;
         }
+
+        alloc_state(backend1);
 
         // check if the backends support the ops
         bool supported = true;
@@ -1622,6 +1626,8 @@ struct test_case {
             //printf("  %s: skipping\n", op_desc(out).c_str());
             return true;
         }
+
+        alloc_state(backend);
 
         if (!ggml_backend_supports_op(backend, out)) {
             // Create test result for unsupported performance test
@@ -8311,6 +8317,146 @@ struct test_depth_mix_rows : public test_case {
     }
 };
 
+// Inkling 2's short convolution over a prompt chunk (convolve() in src/models/inkling2.cpp), its last taps - 1 tokens saved in a recurrent store.
+// form: 0 the model's; 1 the window also read by a second node; 2 the new state written to another offset; 3 lag 1 left out;
+// 4 a layer, four convolutions on one store; 5 as 4, the second one with form 1's reader. Forms 1 to 3 are not one short_conv_rows program.
+struct test_short_conv_rows : public test_case {
+    const int64_t channels;
+    const int64_t taps;
+    const int64_t heads;
+    const int64_t n_tokens;
+    const int64_t offset;
+    const int form;
+    std::vector<ggml_tensor *> outs;
+    int64_t width = 0;   // of the store
+    ggml_context_ptr ctx_store;
+    ggml_backend_buffer_ptr buf_store;
+
+    test_short_conv_rows(int64_t channels = 1024, int64_t taps = 4, int64_t heads = 0, int64_t n_tokens = 32, int64_t offset = 0,
+                         int form = 0)
+        : channels(channels), taps(taps), heads(heads), n_tokens(n_tokens), offset(offset), form(form) {}
+
+    std::string vars() override { return VARS_TO_STR6(channels, taps, heads, n_tokens, offset, form); }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SHORT_CONV_ROWS";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return outs; }
+
+    double max_nmse_err() override { return 1e-5; }
+
+    // every input is exact in BF16, so the store after the graph must be too (no output of the cases has its size)
+    double err(const float * a, const float * b, size_t n) override {
+        if (n == (size_t) width) {
+            return memcmp(a, b, n * sizeof(float)) == 0 ? 0.0 : 1.0;
+        }
+        return nmse(a, b, n);
+    }
+
+    void alloc_state(ggml_backend_t backend) override {
+        buf_store.reset(ggml_backend_alloc_ctx_tensors(ctx_store.get(), backend));
+        GGML_ASSERT(buf_store);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_context * c : { ctx, ctx_store.get() }) {
+            for (ggml_tensor * t = ggml_get_first_tensor(c); t != nullptr; t = ggml_get_next_tensor(c, t)) {
+                if (t->op != GGML_OP_NONE) {
+                    continue;
+                }
+                if (t->type == GGML_TYPE_I32) {
+                    std::vector<int32_t> zeros(ggml_nelements(t), 0);
+                    ggml_backend_tensor_set(t, zeros.data(), 0, ggml_nbytes(t));
+                    continue;
+                }
+                std::vector<float> values(ggml_nelements(t));
+                for (float & v : values) {
+                    v = (rand() % 256 - 128) / 32.0f;
+                }
+                ggml_backend_tensor_set(t, values.data(), 0, ggml_nbytes(t));
+            }
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        outs.clear();
+        const int64_t n_kept = taps - 1;
+        const bool layer = form >= 4;
+        width = layer ? 19968 : offset + n_kept*channels*(form == 2 ? 2 : 1);
+
+        // the state as build_rs reads it
+        buf_store.reset();
+        ctx_store.reset(ggml_init({ /* .mem_size = */ ggml_tensor_overhead(), /* .mem_base = */ nullptr, /* .no_alloc = */ true }));
+        GGML_ASSERT(ctx_store);
+        ggml_tensor * store = ::ggml_new_tensor_2d(ctx_store.get(), GGML_TYPE_F32, width, 1);
+        ggml_set_name(store, "store");
+        ggml_tensor * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+        ggml_set_name(ids, "ids");
+        ggml_tensor * all = ggml_get_rows(ctx, ggml_reshape_2d(ctx, store, width, 1), ids);
+        ggml_tensor * history = ggml_view_2d(ctx, all, width, 1, all->nb[1], 0);
+        history = ggml_reshape_3d(ctx, history, n_kept, width/n_kept, 1);
+
+        auto expand = [&](ggml_tensor * t, bool compare) {
+            if (mode == MODE_TEST) {
+                ggml_build_forward_expand(gf, t);
+                if (compare) {
+                    outs.push_back(t);
+                }
+            }
+        };
+        expand(ggml_view_2d(ctx, store, width, 1, store->nb[1], 0), true);
+
+        auto convolve = [&](int64_t c, int64_t n_heads, int64_t offs, int f) {
+            ggml_tensor * cur = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, c, n_tokens), 1.0f);
+            ggml_tensor * weight = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, taps, c);
+            ggml_set_name(weight, "weight");
+
+            ggml_tensor * past = ggml_view_3d(ctx, history, n_kept, c, 1, history->nb[1], history->nb[2], offs/n_kept*history->nb[1]);
+            ggml_tensor * x = ggml_concat(ctx, past, ggml_transpose(ctx, ggml_reshape_3d(ctx, cur, c, n_tokens, 1)), 0);
+
+            ggml_tensor * last = ggml_view_3d(ctx, x, n_kept, c, 1, x->nb[1], x->nb[2], n_tokens*x->nb[0]);
+            ggml_tensor * cell = ggml_view_2d(ctx, store, n_kept*c, 1, store->nb[1], (offs + (f == 2 ? n_kept*c : 0))*store->nb[0]);
+            expand(ggml_cpy(ctx, last, cell), false);
+
+            ggml_tensor * out = ggml_reshape_2d(ctx, ggml_ssm_conv(ctx, x, weight), c, n_tokens);
+            if (n_heads > 0) {
+                ggml_tensor * dynamic = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, taps*n_heads, n_tokens), 1.0f);
+                dynamic = ggml_reshape_3d(ctx, dynamic, taps, n_heads, n_tokens);
+                for (int64_t lag = 0; lag < taps; ++lag) {
+                    if (f == 3 && lag == 1) {
+                        continue;
+                    }
+                    ggml_tensor * tap = ggml_view_3d(ctx, dynamic, 1, n_heads, n_tokens, dynamic->nb[1], dynamic->nb[2], lag*dynamic->nb[0]);
+                    ggml_tensor * window = ggml_view_3d(ctx, x, n_tokens, c, 1, x->nb[1], x->nb[2], (n_kept - lag)*x->nb[0]);
+                    window = ggml_cont(ctx, ggml_transpose(ctx, window));
+                    window = ggml_reshape_3d(ctx, window, c/n_heads, n_heads, n_tokens);
+                    out = ggml_add(ctx, out, ggml_reshape_2d(ctx, ggml_mul(ctx, window, tap), c, n_tokens));
+                }
+            }
+            out = ggml_scale(ctx, ggml_add(ctx, cur, out), 1.0f/sqrtf((n_heads > 0 ? 2 : 1)*taps + 1));
+            ggml_set_name(out, "conv_out");
+            expand(out, true);
+            if (f == 1) {
+                expand(ggml_cont(ctx, x), true);
+            }
+            return out;
+        };
+
+        if (!layer) {
+            return convolve(channels, heads, offset, form);
+        }
+        // K, V, the attention output and the FFN output; only K with per-token taps, the test context holds no more tensors
+        convolve(channels, heads, 0, 0);
+        convolve(channels, 0, 3072, form == 5 ? 1 : 0);
+        convolve(2304, 0, 6144, 0);
+        return convolve(2304, 0, 13056, 0);
+    }
+};
+
 // Inkling 2's loop-controller gate input: two one-row RMS norms concatenated along the row.
 struct test_norm_concat : public test_case {
     const int64_t width;
@@ -13911,6 +14057,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
              {3, 32, 33, 4096, 1, false}, {2, 1, 2081, 2304, 0, false}, {3, 1, 64, 2304, 3, false},
              {3, 32, 2081, 256, 1, false}, {16, 32, 40, 4096, 2, false}}) {
         test_cases.emplace_back(new test_depth_mix_rows(k, nq, t, w, readers, mixed));
+    }
+    // (C, taps, heads, T, offset, form): the model's sizes, T around the saved tokens and a tile's rows, going up and down in
+    // one process as a cached program must serve the next T; two other tap counts; a layer; what is not one program;
+    // last, more columns of 32 channels than cores
+    for (auto [c, taps, h, t, offs, form] : std::vector<std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t, int>>{
+             {2304, 4, 0, 512, 6144, 0},  {2304, 4, 0, 3, 13056, 0},   {2304, 4, 0, 4, 6144, 0},    {2304, 4, 0, 12, 6144, 0},
+             {2304, 4, 0, 31, 0, 0},      {2304, 4, 0, 32, 0, 0},      {2304, 4, 0, 33, 0, 0},      {2304, 4, 0, 34, 0, 0},
+             {2304, 4, 0, 35, 0, 0},      {2304, 4, 0, 502, 6144, 0},  {1024, 4, 0, 4, 0, 0},       {1024, 4, 0, 33, 3072, 0},
+             {1024, 4, 0, 512, 3072, 0},  {1024, 4, 8, 512, 0, 0},     {1024, 4, 8, 4, 3072, 0},    {1024, 4, 8, 33, 3072, 0},
+             {64, 2, 0, 40, 64, 0},       {96, 3, 3, 40, 192, 0},      {1024, 4, 0, 33, 0, 4},      {1024, 4, 8, 33, 0, 4},
+             {1024, 4, 0, 1, 0, 0},       {1024, 4, 0, 2, 0, 0},       {1024, 4, 0, 33, 0, 1},      {1024, 4, 0, 33, 0, 2},
+             {1024, 4, 8, 33, 0, 3},      {1024, 4, 0, 33, 0, 5},      {8448, 4, 0, 33, 96, 0},     {8448, 4, 4, 65, 0, 0}}) {
+        test_cases.emplace_back(new test_short_conv_rows(c, taps, h, t, offs, form));
     }
     test_cases.emplace_back(new test_head_clip(128, 24, 2, true));
     test_cases.emplace_back(new test_head_clip(16, 24, 2, true));

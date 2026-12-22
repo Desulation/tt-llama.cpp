@@ -275,6 +275,7 @@ ggml_add_backend_library(ggml-metalium
     depth_mix.cpp
     depth_mix_rows.cpp
     rel_bias_rows.cpp
+    short_conv_rows.cpp
     kv_window.cpp
     heads_gate.cpp
     heads_gate_run.cpp
@@ -497,6 +498,9 @@ if(GGML_METALIUM_EMBED_KERNELS)
             rel_bias_rows_reader
             rel_bias_rows_compute
             rel_bias_rows_writer
+            short_conv_rows_reader
+            short_conv_rows_compute
+            short_conv_rows_writer
             kv_window_copy
             heads_gate_reader
             heads_gate_compute

@@ -25,6 +25,7 @@
 #include "depth_mix.hpp"
 #include "depth_mix_rows.hpp"
 #include "rel_bias_rows.hpp"
+#include "short_conv_rows.hpp"
 #include "depth-mix.hpp"
 #include "norm_concat.hpp"
 #include "ctrl_gate.hpp"
@@ -7185,10 +7186,10 @@ bool SsmConvRowsLowering::lowerFusion(ggml_backend_metalium_context * ctx, ggml_
 }
 
 namespace {
-// Inkling 2's convolution above a conv (inkling2.cpp convolve, one token):
+// Inkling 2's convolution above a conv (inkling2.cpp convolve), T = 1 token, or with `chunk` T >= 3:
 //   root = SCALE(ADD(cur, out), s),  out = RESHAPE(conv) [+ term_0 .. + term_{taps-1}]
-//   term_lag = RESHAPE(MUL(RESHAPE(CONT(TRANSPOSE(VIEW(conv_input, column taps - 1 - lag)))), VIEW(RESHAPE(dyn), lag)))
-// each node read by the next alone; the tap views of RESHAPE(dyn) [taps, heads, 1] are its only readers.
+//   term_lag = RESHAPE(MUL(RESHAPE(CONT(TRANSPOSE(VIEW(conv_input, T columns from taps - 1 - lag)))), VIEW(RESHAPE(dyn), lag)))
+// each node read by the next alone; the tap views of RESHAPE(dyn) [taps, heads, T] are its only readers.
 struct inkling_conv_form {
     ggml_tensor * conv = nullptr;
     ggml_tensor * cur = nullptr;
@@ -7201,16 +7202,17 @@ struct inkling_conv_form {
     float scale = 1.0f;
 };
 
-std::optional<inkling_conv_form> metalium_inkling_conv_form(ggml_tensor * root, const FusionFacts & facts) {
+std::optional<inkling_conv_form> metalium_inkling_conv_form(ggml_tensor * root, const FusionFacts & facts, bool chunk = false) {
     auto read_by = [&facts](const ggml_tensor * t, size_t readers) {
         const std::vector<ggml_tensor *> * of = facts.readers_of(t);
         return of != nullptr && of->size() == readers && facts.readers(t) == static_cast<int>(readers) &&
             (t->flags & GGML_TENSOR_FLAG_OUTPUT) == 0;
     };
     if (root == nullptr || root->op != GGML_OP_SCALE || ggml_get_op_params_f32(root, 1) != 0.0f || root->type != GGML_TYPE_F32 ||
-        !ggml_is_contiguous(root) || root->ne[1] != 1 || root->ne[2] != 1 || root->ne[3] != 1) {
+        !ggml_is_contiguous(root) || (chunk ? root->ne[1] < 3 : root->ne[1] != 1) || root->ne[2] != 1 || root->ne[3] != 1) {
         return std::nullopt;
     }
+    const int64_t T = root->ne[1];
     inkling_conv_form f;
     f.scale = ggml_get_op_params_f32(root, 0);
     ggml_tensor * add = root->src[0];
@@ -7241,7 +7243,8 @@ std::optional<inkling_conv_form> metalium_inkling_conv_form(ggml_tensor * root, 
         dyn3d = tap->src[0];
         const size_t lag = tap->view_offs / sizeof(float);
         if (tap->view_offs % sizeof(float) != 0 || lag >= 32 || (lags & (1u << lag)) != 0 || tap->ne[0] != 1 ||
-            tap->ne[1] != dyn3d->ne[1] || win3d->ne[1] != dyn3d->ne[1] || win3d->ne[0] * win3d->ne[1] != root->ne[0]) {
+            tap->ne[1] != dyn3d->ne[1] || win3d->ne[1] != dyn3d->ne[1] || win3d->ne[0] * win3d->ne[1] != root->ne[0] ||
+            (chunk && (tap->ne[2] != T || win3d->ne[2] != T || tap->nb[1] != dyn3d->nb[1] || tap->nb[2] != dyn3d->nb[2]))) {
             return std::nullopt;
         }
         lags |= 1u << lag;
@@ -7258,10 +7261,10 @@ std::optional<inkling_conv_form> metalium_inkling_conv_form(ggml_tensor * root, 
     f.conv = out->src[0];
     const int64_t taps = f.conv->src[1] != nullptr ? f.conv->src[1]->ne[0] : 0;
     if (dyn3d != nullptr) {
-        // every lag once, the tap views dyn3d's only readers, dyn3d [taps, heads, 1] over the dynamic taps
-        if (lags != (1u << taps) - 1 || dyn3d->ne[0] != taps || dyn3d->ne[2] != 1 || !read_by(dyn3d, static_cast<size_t>(taps)) ||
+        // every lag once, the tap views dyn3d's only readers, dyn3d [taps, heads, T] over the dynamic taps
+        if (lags != (1u << taps) - 1 || dyn3d->ne[0] != taps || dyn3d->ne[2] != T || !read_by(dyn3d, static_cast<size_t>(taps)) ||
             dyn3d->src[0] == nullptr || dyn3d->src[0]->type != GGML_TYPE_F32 || !ggml_is_contiguous(dyn3d->src[0]) ||
-            ggml_nelements(dyn3d->src[0]) != taps * dyn3d->ne[1]) {
+            ggml_nelements(dyn3d->src[0]) != taps * dyn3d->ne[1] * T) {
             return std::nullopt;
         }
         f.internal.push_back(const_cast<ggml_tensor *>(dyn3d));
@@ -7271,6 +7274,54 @@ std::optional<inkling_conv_form> metalium_inkling_conv_form(ggml_tensor * root, 
     return f;
 }
 }  // namespace
+
+// The history's views down to the gather: inert while each is read by the next alone; the gather too (with build_rs's
+// view of it and its empty copy of extra rows, metalium_gdn_rs_gather) where the whole chain is. Appended to the site's kill
+// lists; false where the history is no chain of views over the gather.
+template <typename Site>
+static bool metalium_history_kills(ggml_tensor * history, ggml_tensor * gather, const FusionFacts & facts, Site & site) {
+    auto read_by = [&facts](const ggml_tensor * t, size_t readers) {
+        const std::vector<ggml_tensor *> * of = facts.readers_of(t);
+        return of != nullptr && of->size() == readers && facts.readers(t) == static_cast<int>(readers);
+    };
+    for (ggml_tensor * v = history;; v = v->src[0]) {
+        if (v == nullptr || (v->op != GGML_OP_VIEW && v->op != GGML_OP_RESHAPE)) {
+            return false;
+        }
+        if (!read_by(v, 1)) {
+            // read by the views of other windows too (Inkling 2's several convs on one gather): the rest of the chain dies
+            // after planning where all its readers are inert (FusionCandidate::shared_kill_chains)
+            std::vector<ggml_tensor *> chain;
+            for (ggml_tensor * u = v; u != nullptr && (u->op == GGML_OP_VIEW || u->op == GGML_OP_RESHAPE); u = u->src[0]) {
+                chain.push_back(u);
+                ggml_tensor * under = u->src[0];
+                if (under == gather || (under != nullptr && under->op == GGML_OP_VIEW && under->src[0] == gather)) {
+                    if (const std::optional<metalium_rs_gather> rs = metalium_gdn_rs_gather(under, facts)) {
+                        chain.insert(chain.end(), rs->kills.begin(), rs->kills.end());
+                        chain.insert(chain.end(), rs->internal.begin(), rs->internal.end());
+                        chain.insert(chain.end(), rs->sinks.begin(), rs->sinks.end());
+                        site.shared_kill_chain = std::move(chain);
+                    }
+                    break;
+                }
+            }
+            break;
+        }
+        site.kill_requests.push_back(v);
+        ggml_tensor * below = v->src[0];
+        const bool rs_view = below != nullptr && below->op == GGML_OP_VIEW && below->src[0] == gather;
+        if (below == gather || rs_view) {
+            const std::optional<metalium_rs_gather> rs = metalium_gdn_rs_gather(below, facts);
+            if (rs && read_by(below, 1)) {
+                site.kill_requests.insert(site.kill_requests.end(), rs->kills.begin(), rs->kills.end());
+                site.internal_kill_requests.insert(site.internal_kill_requests.end(), rs->internal.begin(), rs->internal.end());
+                site.sink_kill_requests.insert(site.sink_kill_requests.end(), rs->sinks.begin(), rs->sinks.end());
+            }
+            break;
+        }
+    }
+    return true;
+}
 
 std::optional<SsmConvStepLowering::Site>
 SsmConvStepLowering::match(ggml_tensor * node, const FusionFacts & facts) const {
@@ -7448,43 +7499,8 @@ SsmConvStepLowering::match(ggml_tensor * node, const FusionFacts & facts) const 
         rows.width != static_cast<uint32_t>(K * C)) {
         return std::nullopt;
     }
-    // the history's views down to the gather: inert while each is read by the next alone; the gather too (with build_rs's
-    // view of it and its empty copy of extra rows, metalium_gdn_rs_gather) where the whole chain is
-    for (ggml_tensor * v = history;; v = v->src[0]) {
-        if (v == nullptr || (v->op != GGML_OP_VIEW && v->op != GGML_OP_RESHAPE)) {
-            return std::nullopt;
-        }
-        if (!read_by(v, 1)) {
-            // read by the views of other windows too (Inkling 2's several convs on one gather): the rest of the chain dies
-            // after planning where all its readers are inert (FusionCandidate::shared_kill_chains)
-            std::vector<ggml_tensor *> chain;
-            for (ggml_tensor * u = v; u != nullptr && (u->op == GGML_OP_VIEW || u->op == GGML_OP_RESHAPE); u = u->src[0]) {
-                chain.push_back(u);
-                ggml_tensor * under = u->src[0];
-                if (under == gather || (under != nullptr && under->op == GGML_OP_VIEW && under->src[0] == gather)) {
-                    if (const std::optional<metalium_rs_gather> rs = metalium_gdn_rs_gather(under, facts)) {
-                        chain.insert(chain.end(), rs->kills.begin(), rs->kills.end());
-                        chain.insert(chain.end(), rs->internal.begin(), rs->internal.end());
-                        chain.insert(chain.end(), rs->sinks.begin(), rs->sinks.end());
-                        site.shared_kill_chain = std::move(chain);
-                    }
-                    break;
-                }
-            }
-            break;
-        }
-        site.kill_requests.push_back(v);
-        ggml_tensor * below = v->src[0];
-        const bool rs_view = below != nullptr && below->op == GGML_OP_VIEW && below->src[0] == gather;
-        if (below == gather || rs_view) {
-            const std::optional<metalium_rs_gather> rs = metalium_gdn_rs_gather(below, facts);
-            if (rs && read_by(below, 1)) {
-                site.kill_requests.insert(site.kill_requests.end(), rs->kills.begin(), rs->kills.end());
-                site.internal_kill_requests.insert(site.internal_kill_requests.end(), rs->internal.begin(), rs->internal.end());
-                site.sink_kill_requests.insert(site.sink_kill_requests.end(), rs->sinks.begin(), rs->sinks.end());
-            }
-            break;
-        }
+    if (!metalium_history_kills(history, gather, facts, site)) {
+        return std::nullopt;
     }
     site.op.root = node;
     site.op.x = x;
@@ -7559,6 +7575,238 @@ bool SsmConvStepLowering::lowerFusion(ggml_backend_metalium_context * ctx, ggml_
     GGML_METALIUM_OP_SANITY_CHECK(found->root);
     ggml_metalium_ssm_conv_step(found->op);
     return true;
+}
+
+// GGML_METALIUM_SHORT_CONV_ROWS, tri-state: unset takes the device's verdict of the short_conv_rows path, 1 runs each of
+// Inkling 2's short convolutions of a prompt chunk as one program, 0 runs the op chain. Off with GGML_METALIUM_SSM_CONV=0 and in
+// the precise mode, whose op chain holds the window and the saved tokens in FLOAT32.
+static const ggml_metalium_arch_switch g_short_conv_rows_switch = ggml_metalium_env_switch("GGML_METALIUM_SHORT_CONV_ROWS");
+
+// Inkling 2's convolution (metalium_inkling_conv_form) over a chunk of T >= 3 tokens of one sequence as one short_conv_rows
+// program (short_conv_rows.hpp), its saved tokens in a one-row store held here as its row fold (inkling2.cpp convolve):
+//   conv_input = CONCAT(history, TRANSPOSE(x), 0),  history a view of the store's gather at element `segment` of the row
+//   sink = CPY([CONT(]VIEW(conv_input, its last taps - 1 columns)[)], the store row's segment `segment`)
+// The prompt-chunk counterpart of SsmConvStepLowering, with the same inert nodes; a chunk of 2 tokens would keep a saved token.
+class ShortConvRowsLowering final : public FusionLoweringBase {
+public:
+    struct Site {
+        ggml_tensor * root = nullptr;
+        const ggml_tensor * x = nullptr;
+        const ggml_tensor * kernel = nullptr;
+        const ggml_tensor * dyn = nullptr;
+        const ggml_tensor * store = nullptr;
+        ggml_tensor * cpy = nullptr;
+        uint32_t taps = 0;
+        uint32_t heads = 0;
+        uint32_t segment = 0;
+        float scale = 1.0f;
+        std::vector<ggml_tensor *> kill_requests;
+        std::vector<ggml_tensor *> internal_kill_requests;
+        std::vector<ggml_tensor *> sink_kill_requests;
+        std::vector<ggml_tensor *> root_reads;
+        std::vector<ggml_tensor *> shared_kill_chain;   // the gather's chain the layer's other convolutions read too
+    };
+
+    explicit ShortConvRowsLowering(MetaliumSsmScanFusedFacts facts) : facts_(std::move(facts)) {}
+    std::string_view name() const override { return "short_conv_rows"; }
+    std::optional<FusionCandidate> matchFusion(ggml_tensor * node, const FusionFacts & facts,
+                                               MetaliumFusionSites & sites) const override {
+        GGML_UNUSED(sites);
+        std::optional<Site> site = match(node, facts);
+        if (!site) {
+            return std::nullopt;
+        }
+        FusionCandidate candidate;
+        candidate.kill_requests = std::move(site->kill_requests);
+        candidate.internal_kill_requests = std::move(site->internal_kill_requests);
+        candidate.sink_kill_requests = std::move(site->sink_kill_requests);
+        candidate.root_reads = std::move(site->root_reads);
+        static const bool shared_kills = ggml_metalium_env_flag("GGML_METALIUM_SHARED_KILLS", true);
+        if (shared_kills && !site->shared_kill_chain.empty()) {
+            candidate.shared_kill_chains.push_back(std::move(site->shared_kill_chain));
+        }
+        return candidate;
+    }
+    bool bindFusion(ggml_tensor * node, const FusionFacts & facts, MetaliumFusionSites & sites) const override {
+        std::optional<Site> site = match(node, facts);
+        if (!site) {
+            return false;
+        }
+        sites.bind<Site>(node, std::move(*site));
+        return true;
+    }
+    bool lowerFusion(ggml_backend_metalium_context * ctx, ggml_tensor * node, MetaliumFusionSites & sites) const override {
+        const Site * site = sites.find<Site>(node);
+        return site != nullptr && apply(ctx, *site);
+    }
+
+private:
+    std::optional<Site> match(ggml_tensor * node, const FusionFacts & facts) const;
+
+    bool apply(ggml_backend_metalium_context * ctx, const Site & site) const {
+        using tt::tt_metal::DataType;
+        GGML_METALIUM_OP_SANITY_CHECK(site.root);
+        const uint32_t C = (uint32_t) site.root->ne[0], T = (uint32_t) site.root->ne[1];
+        std::string held;
+        auto operand = [&](const char * what, const ggml_tensor * t, const ttnn::Shape & shape) {
+            const ttnn::Tensor x = metalium_dram_tile_operand(t, shape);
+            held += fmt::format(" {} {}", what, x.dtype());
+            return x.dtype() == DataType::BFLOAT16 ? x : ttnn::typecast(x, DataType::BFLOAT16);
+        };
+        const ttnn::Tensor x = operand("x", site.x, ttnn::Shape({1, 1, T, C}));
+        const ttnn::Tensor weight = operand("weight", site.kernel, ttnn::Shape({1, 1, C, site.taps}));
+        std::optional<ttnn::Tensor> dyn;
+        if (site.dyn != nullptr) {
+            dyn = operand("taps", site.dyn, ttnn::Shape({1, 1, T, site.taps * site.heads}));
+        } else {
+            held += " taps none";
+        }
+        ggml_tensor_extra_metalium * folded = ggml_metalium_resolve_folded(site.store);
+        GGML_ASSERT(folded != nullptr && "metalium: the short convolution's store is not held as its row fold");
+        const ttnn::Tensor & store = *folded->row_folded;
+        if (const char * refusal = ttggml::short_conv_rows_operand_refusal(x, weight, dyn, store, site.taps, site.heads, site.segment)) {
+            GGML_ABORT("short_conv_rows: %s", refusal);
+        }
+        metalium_drop_host_copies(site.cpy);   // the inert write-back's: the store is the device's from here on
+        const ttnn::Tensor out = ttggml::short_conv_rows(x, weight, dyn, store, site.taps, site.heads, site.segment, site.scale);
+        ctx->dev_ctx->admission.mark_taken(ggml_metalium_arch_path::short_conv_rows);
+        // FLOAT32, as the op chain's SCALE leaves it
+        ggml_metalium_store_tensor((ggml_tensor_extra_metalium *) site.root->extra, reshape_tt_tensor_into_ggml(out, site.root));
+        metalium_log_once(fmt::format("short_conv_rows: one program, {} channels, {} taps, {} heads,{}", C, site.taps, site.heads, held));
+        return true;
+    }
+
+    MetaliumSsmScanFusedFacts facts_;
+};
+
+std::optional<ShortConvRowsLowering::Site>
+ShortConvRowsLowering::match(ggml_tensor * node, const FusionFacts & facts) const {
+    static const bool ssm_conv_on = ggml_metalium_ssm_conv_on_device(ggml_metalium_env_switch("GGML_METALIUM_SSM_CONV", true));
+    if (node->op != GGML_OP_SCALE || !ssm_conv_on || ggml_metalium_precise_mode() || !facts_.store_resident || facts.admission == nullptr ||
+        !ggml_metalium_short_conv_rows_admits(g_short_conv_rows_switch, *facts.admission, nullptr)) {
+        return std::nullopt;
+    }
+    const std::optional<inkling_conv_form> ink = metalium_inkling_conv_form(node, facts, true);
+    if (!ink) {
+        return std::nullopt;
+    }
+    auto read_by = [&facts](const ggml_tensor * t, size_t readers) {
+        const std::vector<ggml_tensor *> * of = facts.readers_of(t);
+        return of != nullptr && of->size() == readers && facts.readers(t) == static_cast<int>(readers);
+    };
+    ggml_tensor * conv = ink->conv;
+    ggml_tensor * conv_input = conv->src[0];
+    const ggml_tensor * kernel = conv->src[1];
+    if (conv->type != GGML_TYPE_F32 || !ggml_is_contiguous(conv) || !read_by(conv, 1) || conv_input == nullptr || kernel == nullptr ||
+        kernel->type != GGML_TYPE_F32 || !ggml_is_contiguous(kernel) || kernel->ne[2] != 1 || kernel->ne[3] != 1) {
+        return std::nullopt;
+    }
+    const int64_t taps = kernel->ne[0], C = kernel->ne[1], K = taps - 1, T = node->ne[1], heads = ink->heads;
+    if (taps < 2 || taps > ttggml::short_conv_rows_max_taps || C % 32 != 0 ||
+        C / 32 > static_cast<int64_t>(ttggml::short_conv_rows_max_columns_per_core) * facts_.cores ||
+        (heads != 0 && (C % heads != 0 || C / heads % 32 != 0 || taps * heads > ttggml::short_conv_rows_max_dyn)) ||
+        node->ne[0] != C || conv->ne[0] != C || conv->ne[1] != T || conv->ne[2] != 1 || conv->ne[3] != 1) {
+        return std::nullopt;
+    }
+    if (conv_input->op != GGML_OP_CONCAT || ggml_get_op_params_i32(conv_input, 0) != 0 || conv_input->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(conv_input) || conv_input->ne[0] != K + T || conv_input->ne[1] != C || conv_input->ne[2] != 1 ||
+        conv_input->ne[3] != 1) {
+        return std::nullopt;
+    }
+    ggml_tensor * history = conv_input->src[0];
+    ggml_tensor * tokens = conv_input->src[1];
+    if (history == nullptr || history->type != GGML_TYPE_F32 || history->ne[0] != K || history->ne[1] != C || history->ne[2] != 1 ||
+        history->ne[3] != 1 || history->nb[0] != sizeof(float) || history->nb[1] != static_cast<size_t>(K) * sizeof(float) ||
+        tokens == nullptr || tokens->op != GGML_OP_TRANSPOSE || tokens->ne[0] != T || tokens->ne[1] != C || !read_by(tokens, 1)) {
+        return std::nullopt;
+    }
+    // the tokens added back are the conv's own
+    const ggml_tensor * x = tokens->src[0];
+    if (x == nullptr || x->type != GGML_TYPE_F32 || x->ne[0] != C || x->ne[1] != T || ggml_nelements(x) != C * T || !ggml_is_contiguous(x) ||
+        (ink->cur != x && (x->op != GGML_OP_RESHAPE || x->src[0] != ink->cur))) {
+        return std::nullopt;
+    }
+    // the history: a view of a whole one-row store's gather (build_rs), at element `segment` of the row
+    ggml_tensor * gather = history->view_src;
+    if (gather == nullptr || gather->op != GGML_OP_GET_ROWS || history->view_offs % sizeof(float) != 0) {
+        return std::nullopt;
+    }
+    const ggml_tensor * store = ggml_metalium_storage_leaf(gather->src[0]);
+    if (store == nullptr || store->type != GGML_TYPE_F32 || store->ne[1] != 1 || ggml_nelements(gather->src[0]) != ggml_nelements(store) ||
+        ggml_nelements(gather) != ggml_nelements(store) || !facts_.store_resident(store, metalium_leaf_uses(store, facts))) {
+        return std::nullopt;
+    }
+    const uint64_t segment = history->view_offs / sizeof(float);
+    if (segment % static_cast<uint64_t>(32 * K) != 0 || segment + static_cast<uint64_t>(K * C) > static_cast<uint64_t>(store->ne[0])) {
+        return std::nullopt;
+    }
+    // the window's readers: the conv, the per-token windows of lag 0 .. taps - 1 and the write-back's view
+    const std::vector<ggml_tensor *> * input_readers = facts.readers_of(conv_input);
+    const size_t windows = ink->windows.size();
+    if (input_readers == nullptr || input_readers->size() != 2 + windows || facts.readers(conv_input) != static_cast<int>(2 + windows)) {
+        return std::nullopt;
+    }
+    for (size_t i = 0; i < windows; ++i) {
+        const ggml_tensor * w = ink->windows[i];
+        if (w->view_src != conv_input || w->src[0] != conv_input || w->view_offs != (K - ink->window_lags[i]) * sizeof(float) ||
+            w->ne[0] != T || w->ne[1] != C || w->ne[2] != 1 || w->nb[0] != sizeof(float) || w->nb[1] != conv_input->nb[1]) {
+            return std::nullopt;
+        }
+    }
+    ggml_tensor * last = nullptr;
+    for (ggml_tensor * r : *input_readers) {
+        if (r != conv && std::find(ink->windows.begin(), ink->windows.end(), r) == ink->windows.end()) {
+            last = r;
+        }
+    }
+    if (last == nullptr || last->op != GGML_OP_VIEW || last->view_src != conv_input || last->src[0] != conv_input ||
+        last->view_offs != static_cast<size_t>(T) * sizeof(float) || last->ne[0] != K || last->ne[1] != C || last->ne[2] != 1 ||
+        last->ne[3] != 1 || last->nb[0] != sizeof(float) || last->nb[1] != conv_input->nb[1] || !read_by(last, 1)) {
+        return std::nullopt;
+    }
+    // copied (through a CONT read by it alone) by a CPY nothing reads into the segment the history reads
+    ggml_tensor * cpy = facts.readers_of(last)->front();
+    ggml_tensor * cont = nullptr;
+    if (cpy->op == GGML_OP_CONT && read_by(cpy, 1)) {
+        cont = cpy;
+        cpy = facts.readers_of(cont)->front();
+    }
+    if (cpy->op != GGML_OP_CPY || cpy->src[0] != (cont != nullptr ? cont : last) || cpy->src[1] == nullptr || facts.readers(cpy) != 0 ||
+        ggml_metalium_storage_leaf(cpy->src[1]) != store) {
+        return std::nullopt;
+    }
+    const ggml_metalium_rs_row_plan rows = ggml_metalium_rs_plan_rows(cpy->src[1], store);
+    if (!rows.ok || rows.count != 1 || rows.groups != 1 || rows.first != 0 || rows.offset != segment ||
+        rows.width != static_cast<uint32_t>(K * C)) {
+        return std::nullopt;
+    }
+    Site site;
+    site.kill_requests = ink->kills;
+    site.internal_kill_requests = ink->internal;
+    if (!metalium_history_kills(history, gather, facts, site)) {
+        return std::nullopt;
+    }
+    site.kill_requests.insert(site.kill_requests.end(), {conv, tokens, last});
+    if (cont != nullptr) {
+        site.kill_requests.push_back(cont);
+    }
+    site.internal_kill_requests.push_back(conv_input);
+    site.sink_kill_requests.push_back(cpy);
+    site.root_reads = {const_cast<ggml_tensor *>(x), const_cast<ggml_tensor *>(kernel)};
+    if (ink->dyn != nullptr) {
+        site.root_reads.push_back(const_cast<ggml_tensor *>(ink->dyn));
+    }
+    site.root = node;
+    site.x = x;
+    site.kernel = kernel;
+    site.dyn = ink->dyn;
+    site.store = store;
+    site.cpy = cpy;
+    site.taps = static_cast<uint32_t>(taps);
+    site.heads = ink->heads;
+    site.segment = static_cast<uint32_t>(segment);
+    site.scale = ink->scale;
+    return site;
 }
 
 std::optional<GdnChunkRowsLowering::Site>
@@ -10343,6 +10591,7 @@ MetaliumLoweringSet::MetaliumLoweringSet(const ggml_metalium_admission * admissi
     // after the fused GDN layer, which takes its conv window itself; ahead of the activation and elementwise fusions that
     // would claim the SiLU or the bias ADD
     lowerings_.push_back(std::make_unique<SsmConvStepLowering>(ssm_scan_fused));
+    lowerings_.push_back(std::make_unique<ShortConvRowsLowering>(ssm_scan_fused));
     lowerings_.push_back(std::make_unique<GdnChunkRowsLowering>(gdn_step_fused.prefill_rows_on, gdn_step_fused.head_cores,
                                                                gdn_step_fused.heads_norm_on,
                                                                gdn_step_fused.heads_gate_forms_on));
