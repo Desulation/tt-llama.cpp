@@ -2195,6 +2195,25 @@ ggml_metalium_store ggml_metalium_tensor_store(const ggml_tensor * tensor) {
         ? metalium_block_float_store(tensor->type, metalium_dense_beside_expert_stacks(tensor)) : ggml_metalium_store::bfloat16;
 }
 
+std::optional<ggml_type> ggml_metalium_expert_records(const ggml_tensor * stack) {
+    const ggml_tensor * leaf = stack != nullptr ? ggml_metalium_matmul_weight_leaf(stack) : nullptr;
+    const auto * meta = leaf != nullptr ? static_cast<const ggml_tensor_extra_metalium *>(leaf->extra) : nullptr;
+    if (meta == nullptr) {
+        return std::nullopt;
+    }
+    if (meta->gguf != nullptr) {
+        return meta->gguf->plan->type;
+    }
+    if (meta->moe_compute != nullptr && meta->expert_stack == nullptr) {
+        for (size_t i = 0; i < meta->moe_compute->stacks.size(); ++i) {
+            if (meta->moe_compute->stacks[i] == leaf) {
+                return meta->moe_compute->records[i];
+            }
+        }
+    }
+    return std::nullopt;
+}
+
 static bool public_metalium_arch(
         tt::ARCH arch,
         enum ggml_backend_metalium_arch * public_arch) {

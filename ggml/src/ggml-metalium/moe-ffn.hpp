@@ -189,6 +189,10 @@ struct ggml_metalium_moe_ffn {
     ggml_metalium_store gate_store = ggml_metalium_store::bfloat16;   // the fused gate_up's when fused
     ggml_metalium_store up_store   = ggml_metalium_store::bfloat16;
     ggml_metalium_store down_store = ggml_metalium_store::bfloat16;
+    // the type of the GGUF records that hold the stack; empty: a block-float stack
+    std::optional<ggml_type> gate_records;   // the fused gate_up's when fused
+    std::optional<ggml_type> up_records;
+    std::optional<ggml_type> down_records;
     std::vector<ggml_tensor *> kill;
     std::vector<ggml_tensor *> internal;
 };
@@ -197,11 +201,15 @@ struct ggml_metalium_moe_ffn {
 // along ne[0] (a reduce_scatter), else nullptr. Empty: no collective is seen.
 using ggml_metalium_moe_collective_source = std::function<ggml_tensor *(const ggml_tensor *)>;
 
+// The type of the GGUF records that hold an expert stack, or nullopt for a block-float stack.
+using ggml_metalium_moe_records_of = std::function<std::optional<ggml_type>(const ggml_tensor *)>;
+
 inline std::optional<ggml_metalium_moe_ffn> ggml_metalium_moe_match_ffn(
         ggml_tensor * root,
         const ggml_metalium_moe_readers & uses,
         const std::function<ggml_metalium_store(const ggml_tensor *)> & store_of,
-        const ggml_metalium_moe_collective_source & collective_source = {})
+        const ggml_metalium_moe_collective_source & collective_source = {},
+        const ggml_metalium_moe_records_of & records_of = {})
 {
     const std::optional<ggml_metalium_moe_slot_sum> sum = ggml_metalium_moe_match_slot_sum(root, uses);
     if (!sum) {
@@ -348,6 +356,11 @@ inline std::optional<ggml_metalium_moe_ffn> ggml_metalium_moe_match_ffn(
     ffn.gate_store = store_of(ffn.gate.stack);
     ffn.up_store = ffn.fused ? ffn.gate_store : store_of(ffn.up.stack);
     ffn.down_store = store_of(ffn.down.stack);
+    if (records_of) {
+        ffn.gate_records = records_of(ffn.gate.stack);
+        ffn.up_records = ffn.fused ? ffn.gate_records : records_of(ffn.up.stack);
+        ffn.down_records = records_of(ffn.down.stack);
+    }
 
     ffn.kill.insert(ffn.kill.end(), sum->views.begin(), sum->views.end());
     ffn.kill.insert(ffn.kill.end(), sum->adds.begin(), sum->adds.end());
@@ -817,15 +830,50 @@ inline uint32_t ggml_metalium_moe_compute_ring(std::string_view architecture)
     return architecture == "wormhole_b0" ? 12 : 8;
 }
 
-// Why a matched FFN is not one moe_compute call, or nullptr: the op reads BFLOAT4_B weights only (nothing validates
+// moe_compute's GGUF weight formats (w2_gguf_dtype, w0_w1_gguf_dtype): CMakeLists.txt probes the pinned tt-metal for them
+// (GGML_METALIUM_HAVE_MOE_COMPUTE_GGUF_DTYPES).
+#ifdef GGML_METALIUM_HAVE_MOE_COMPUTE_GGUF_DTYPES
+constexpr bool GGML_METALIUM_MOE_COMPUTE_GGUF_LOWERED = true;
+#else
+constexpr bool GGML_METALIUM_MOE_COMPUTE_GGUF_LOWERED = false;
+#endif
+
+// Why the op does not read a matched FFN's expert stacks as they are held, or nullptr: BFLOAT4_B tiles, and on a SITU
+// site of a build that takes them (`gguf_lowered`) Q4_K or Q5_0 records, of the gate and up only together with the down's
+// (the op's own rule). Records anywhere else are judged by their block-float rule, and the device refusal finds them.
+inline const char * ggml_metalium_moe_compute_store_refusal(const ggml_metalium_moe_ffn & site, bool gguf_lowered)
+{
+    if (site.situ && gguf_lowered && (site.gate_records || site.up_records || site.down_records)) {
+        const auto taken = [](const std::optional<ggml_type> & records, ggml_metalium_store store) {
+            return records ? *records == GGML_TYPE_Q4_K || *records == GGML_TYPE_Q5_0 : store == ggml_metalium_store::bfloat4_b;
+        };
+        if (!taken(site.gate_records, site.gate_store) || !taken(site.up_records, site.up_store) ||
+            !taken(site.down_records, site.down_store)) {
+            return "an expert weight is neither stored BFLOAT4_B nor held as Q4_K or Q5_0 GGUF records";
+        }
+        if (site.gate_records != site.up_records) {
+            return "the gate and up stacks are not held in one form";
+        }
+        if (site.gate_records && !site.down_records) {
+            return "gate/up as GGUF records needs the down stack as GGUF records";
+        }
+        return nullptr;
+    }
+    if (site.gate_store != ggml_metalium_store::bfloat4_b || site.up_store != ggml_metalium_store::bfloat4_b ||
+        site.down_store != ggml_metalium_store::bfloat4_b) {
+        return "an expert weight is not stored BFLOAT4_B: moe_compute reads BFLOAT4_B weights only";
+    }
+    return nullptr;
+}
+
+// Why a matched FFN is not one moe_compute call, or nullptr: the op reads the stacks as held (above; nothing validates
 // the stack's dtype), weights its rows after the experts, takes the expert biases of all three projections or none, and
 // needs H and ff as tile multiples, ff / 32 at least one tile per ring core, k within its routing and E within its
 // UINT16 ids.
 inline const char * ggml_metalium_moe_compute_claim_refusal(const ggml_metalium_moe_ffn & site, uint32_t ring_cores)
 {
-    if (site.gate_store != ggml_metalium_store::bfloat4_b || site.up_store != ggml_metalium_store::bfloat4_b ||
-        site.down_store != ggml_metalium_store::bfloat4_b) {
-        return "an expert weight is not stored BFLOAT4_B: moe_compute reads BFLOAT4_B weights only";
+    if (const char * store = ggml_metalium_moe_compute_store_refusal(site, GGML_METALIUM_MOE_COMPUTE_GGUF_LOWERED)) {
+        return store;
     }
     if (site.weights_before_ffn) {
         return "the router weights scale the FFN input: moe_compute weights nothing inside the op";
@@ -911,9 +959,10 @@ inline const char * ggml_metalium_moe_combine_rows_compute_refusal(
         ggml_tensor * root, const ggml_metalium_moe_readers & uses,
         const std::function<ggml_metalium_store(const ggml_tensor *)> & store_of, ggml_metalium_arch_switch compute_switch,
         const ggml_metalium_admission & admission, bool build_lowers_moe_compute,
-        const std::function<const char *(const ggml_metalium_moe_ffn &)> & device_refusal = {})
+        const std::function<const char *(const ggml_metalium_moe_ffn &)> & device_refusal = {},
+        const ggml_metalium_moe_records_of & records_of = {})
 {
-    const std::optional<ggml_metalium_moe_ffn> site = ggml_metalium_moe_match_ffn(root, uses, store_of);
+    const std::optional<ggml_metalium_moe_ffn> site = ggml_metalium_moe_match_ffn(root, uses, store_of, {}, records_of);
     return site && ggml_metalium_moe_compute_refusal(*site, compute_switch, admission, build_lowers_moe_compute) == nullptr &&
                    (!device_refusal || device_refusal(*site) == nullptr)
         ? "its rows come from a moe_compute site, whose root makes them" : nullptr;

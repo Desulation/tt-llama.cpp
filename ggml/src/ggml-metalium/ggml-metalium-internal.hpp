@@ -219,6 +219,8 @@ struct ggml_metalium_moe_compute_weights {
     std::array<const ggml_tensor *, 3> stacks{};
     // the stacks' mesh placements (a tensor-parallel split holds each chip's shard), which a stack given back takes
     std::array<std::optional<tt::tt_metal::TensorTopology>, 3> topology;
+    // the stacks packed from GGUF records, by the records' type; empty: from BFLOAT4_B tiles
+    std::array<std::optional<ggml_type>, 3> records;
     ggml_metalium_moe_pack_shape shape;
     bool fused = false;
     // over a tensor-parallel split: whole experts a chip (shape.experts of all_experts, joined from the chips' slices of
@@ -771,6 +773,9 @@ void ggml_metalium_store_tensor(ggml_tensor_extra_metalium* meta, std::shared_pt
 void ggml_metalium_store_handoff(const ggml_backend_metalium_context * ctx, const ggml_tensor * node, ttnn::Tensor value);
 std::shared_ptr<ttnn::Tensor> ggml_metalium_index_f32_operand(const ggml_tensor * source, std::shared_ptr<ttnn::Tensor> realized);
 ggml_metalium_store ggml_metalium_tensor_store(const ggml_tensor * tensor);
+// The type of the GGUF records that hold an expert stack, on the device or in its layer's packed weights; nullopt: a
+// block-float stack.
+std::optional<ggml_type> ggml_metalium_expert_records(const ggml_tensor * stack);
 
 ttnn::Tensor reshape_tt_tensor_into_ggml(const ttnn::Tensor& tensor, const struct ggml_tensor * node);
 

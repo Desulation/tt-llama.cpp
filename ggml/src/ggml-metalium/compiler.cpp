@@ -1444,7 +1444,8 @@ private:
         const auto uses = [&](const ggml_tensor * t) { return facts.readers(t); };
         if (ggml_metalium_moe_combine_rows_compute_refusal(sum.root, uses, ggml_metalium_tensor_store,
                 g_moe_compute_switch, *facts.admission, GGML_METALIUM_MOE_COMPUTE_LOWERED,
-                [&](const ggml_metalium_moe_ffn & site) { return facts.moe_compute_device_refusal(site); }) != nullptr) {
+                [&](const ggml_metalium_moe_ffn & site) { return facts.moe_compute_device_refusal(site); },
+                ggml_metalium_expert_records) != nullptr) {
             return std::nullopt;
         }
         return ggml_metalium_moe_match_slot_combine(sum, uses);
@@ -1463,7 +1464,8 @@ private:
         }
         if (const char * reason = ggml_metalium_moe_combine_rows_compute_refusal(sum.root, uses, ggml_metalium_tensor_store,
                 g_moe_compute_switch, *facts.admission, GGML_METALIUM_MOE_COMPUTE_LOWERED,
-                [&](const ggml_metalium_moe_ffn & site) { return facts.moe_compute_device_refusal(site); })) {
+                [&](const ggml_metalium_moe_ffn & site) { return facts.moe_compute_device_refusal(site); },
+                ggml_metalium_expert_records)) {
             if (declined != nullptr) {
                 *declined = reason;
             }
@@ -5284,7 +5286,8 @@ MoeComputeLowering::site_of(ggml_tensor * node, const FusionFacts & facts, Metal
         return std::nullopt;
     }
     std::optional<ggml_metalium_moe_ffn> site = ggml_metalium_moe_match_ffn(
-        node, [&](const ggml_tensor * t) { return facts.readers(t); }, ggml_metalium_tensor_store, ggml_metalium_tp_reduce_scatter_source);
+        node, [&](const ggml_tensor * t) { return facts.readers(t); }, ggml_metalium_tensor_store, ggml_metalium_tp_reduce_scatter_source,
+        ggml_metalium_expert_records);
     if (!site) {
         return std::nullopt;
     }
@@ -5375,7 +5378,8 @@ bool MoeComputeLowering::bindFusion(ggml_tensor * node, const FusionFacts & fact
         for (int i = 0; i < 2 && !site; i++) {
             const std::optional<Chain> chain = node->src[i] != nullptr ? chain_of(node->src[i], facts) : std::nullopt;
             if (chain && chain->add == node) {
-                site = ggml_metalium_moe_match_ffn(node->src[i], uses, ggml_metalium_tensor_store, ggml_metalium_tp_reduce_scatter_source);
+                site = ggml_metalium_moe_match_ffn(node->src[i], uses, ggml_metalium_tensor_store, ggml_metalium_tp_reduce_scatter_source,
+                                                   ggml_metalium_expert_records);
                 if (site && site->collective != nullptr) {
                     site.reset();   // the sum of a chip's slice is claimed at its root; the ADD runs after the collective
                 } else if (site) {
@@ -5386,7 +5390,8 @@ bool MoeComputeLowering::bindFusion(ggml_tensor * node, const FusionFacts & fact
         }
     }
     if (!site) {
-        site = ggml_metalium_moe_match_ffn(node, uses, ggml_metalium_tensor_store, ggml_metalium_tp_reduce_scatter_source);
+        site = ggml_metalium_moe_match_ffn(node, uses, ggml_metalium_tensor_store, ggml_metalium_tp_reduce_scatter_source,
+                                           ggml_metalium_expert_records);
     }
     if (!site) {
         return false;
