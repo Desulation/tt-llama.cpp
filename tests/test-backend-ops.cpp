@@ -14059,7 +14059,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_depth_mix_rows(k, nq, t, w, readers, mixed));
     }
     // (C, taps, heads, T, offset, form): the model's sizes, T around the saved tokens and a tile's rows, going up and down in
-    // one process as a cached program must serve the next T; two other tap counts; a layer; then what is not one program
+    // one process as a cached program must serve the next T; two other tap counts; a layer; what is not one program;
+    // last, more columns of 32 channels than cores
     for (auto [c, taps, h, t, offs, form] : std::vector<std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t, int>>{
              {2304, 4, 0, 512, 6144, 0},  {2304, 4, 0, 3, 13056, 0},   {2304, 4, 0, 4, 6144, 0},    {2304, 4, 0, 12, 6144, 0},
              {2304, 4, 0, 31, 0, 0},      {2304, 4, 0, 32, 0, 0},      {2304, 4, 0, 33, 0, 0},      {2304, 4, 0, 34, 0, 0},
@@ -14067,7 +14068,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
              {1024, 4, 0, 512, 3072, 0},  {1024, 4, 8, 512, 0, 0},     {1024, 4, 8, 4, 3072, 0},    {1024, 4, 8, 33, 3072, 0},
              {64, 2, 0, 40, 64, 0},       {96, 3, 3, 40, 192, 0},      {1024, 4, 0, 33, 0, 4},      {1024, 4, 8, 33, 0, 4},
              {1024, 4, 0, 1, 0, 0},       {1024, 4, 0, 2, 0, 0},       {1024, 4, 0, 33, 0, 1},      {1024, 4, 0, 33, 0, 2},
-             {1024, 4, 8, 33, 0, 3},      {1024, 4, 0, 33, 0, 5}}) {
+             {1024, 4, 8, 33, 0, 3},      {1024, 4, 0, 33, 0, 5},      {8448, 4, 0, 33, 96, 0},     {8448, 4, 4, 65, 0, 0}}) {
         test_cases.emplace_back(new test_short_conv_rows(c, taps, h, t, offs, form));
     }
     test_cases.emplace_back(new test_head_clip(128, 24, 2, true));

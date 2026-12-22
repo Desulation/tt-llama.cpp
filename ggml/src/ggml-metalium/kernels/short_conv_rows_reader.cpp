@@ -79,7 +79,7 @@ void kernel_main() {
     constexpr uint32_t cb_windows = 0, cb_weight = 1, cb_dyn = 2, cb_scratch = 3, cb_fold = 4;
     uint32_t above = get_write_ptr(cb_scratch), here = above + bf16_bytes;
     const uint32_t weight_l1 = here + bf16_bytes, dyn_l1 = weight_l1 + bf16_bytes;
-    const uint32_t fold_l1 = get_write_ptr(cb_fold);
+    const uint32_t fold_l1 = (get_write_ptr(cb_fold) + block_bytes - 1) & ~(block_bytes - 1);   // DRAM reads land at the same offset mod 64
     volatile tt_l1_ptr uint32_t* const fold = words(fold_l1);
 
     // fold(half row i, its address in the store) over the column's K rows
