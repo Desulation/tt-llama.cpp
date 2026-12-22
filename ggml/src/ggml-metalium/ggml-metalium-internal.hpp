@@ -175,6 +175,7 @@ struct ggml_metalium_decode_lowering {
 };
 
 namespace ttggml {
+struct gguf_linear_plan;
 struct gguf_linear_weight;
 }
 
@@ -221,6 +222,7 @@ struct ggml_metalium_moe_compute_weights {
     std::array<std::optional<tt::tt_metal::TensorTopology>, 3> topology;
     // the stacks packed from GGUF records, by the records' type; empty: from BFLOAT4_B tiles
     std::array<std::optional<ggml_type>, 3> records;
+    std::array<std::shared_ptr<const ttggml::gguf_linear_plan>, 3> record_plans;   // where a stack given back places them
     ggml_metalium_moe_pack_shape shape;
     bool fused = false;
     // over a tensor-parallel split: whole experts a chip (shape.experts of all_experts, joined from the chips' slices of
@@ -230,7 +232,6 @@ struct ggml_metalium_moe_compute_weights {
     uint32_t all_experts = 0;
     // GGML_METALIUM_MOE_RESTORE_CHECK=1: each chip's packed stack words, to compare with what a give-back rebuilds
     std::vector<std::array<std::vector<uint32_t>, 3>> check_words;
-    std::array<std::vector<uint8_t>, 3> check_bytes;   // the GGUF bytes of a stack packed from records
 };
 
 struct ggml_tensor_extra_metalium {
@@ -1622,10 +1623,6 @@ void ggml_backend_metalium_buffer_set_tensor_impl(ggml_backend_buffer_t buffer,
 extern std::atomic<uint64_t> g_metalium_readback_device_routes;
 extern std::atomic<uint64_t> g_metalium_readback_page_fallbacks;
 const char * metalium_gguf_readback_refusal(const ggml_tensor_extra_metalium * meta);
-// The GGUF bytes of a weight held as GGUF records, as its last whole upload gave them.
-std::vector<uint8_t> metalium_gguf_read(const ggml_tensor * tensor);
-// An expert stack's GGUF bytes into its records on one chip (meta->gguf), as its first upload placed them.
-void metalium_gguf_upload_stack(ttnn::MeshDevice * device, const ggml_tensor * stack, const void * blocks);
 // fn(i) for i in [0, count) over the host threads of an upload.
 void metalium_host_parallel_each(size_t count, const std::function<void(size_t)> & fn);
 void ggml_backend_metalium_buffer_get_tensor_impl(ggml_backend_buffer_t buffer,

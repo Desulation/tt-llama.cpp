@@ -1941,7 +1941,7 @@ const char * metalium_gguf_readback_refusal(const ggml_tensor_extra_metalium * m
 
 // The GGUF bytes of a weight held as GGUF records: each chip's records read back and unpacked, a split's K pad dropped and
 // its shards joined, TQ1_0 under TQ2_0 encoded back. Exactly the bytes of the last whole upload.
-std::vector<uint8_t> metalium_gguf_read(const ggml_tensor * tensor) {
+static std::vector<uint8_t> metalium_gguf_read(const ggml_tensor * tensor) {
     const auto * meta = static_cast<const ggml_tensor_extra_metalium *>(tensor->extra);
     if(const char * refusal = metalium_gguf_readback_refusal(meta)) {
         GGML_ABORT("metalium: get_tensor of '%s', held as GGUF records: %s", tensor->name, refusal);
@@ -1985,13 +1985,6 @@ std::vector<uint8_t> metalium_gguf_read(const ggml_tensor * tensor) {
     }
     GGML_ASSERT(image.size() == ggml_nbytes(tensor));
     return image;
-}
-
-void metalium_gguf_upload_stack(ttnn::MeshDevice * device, const ggml_tensor * stack, const void * blocks) {
-    auto * meta = static_cast<ggml_tensor_extra_metalium *>(stack->extra);
-    meta->gguf = std::make_shared<const ttggml::gguf_linear_weight>(ttggml::gguf_linear_upload(
-        device, stack->type, std::vector<const void *>{blocks}, stack->ne[1], stack->ne[0], stack->ne[2], stack->name,
-        static_cast<unsigned>(metalium_upload_threads()), metalium_gguf_collector_share(device), metalium_gguf_prep_split(device)));
 }
 
 void ggml_backend_metalium_buffer_get_tensor_impl(ggml_backend_buffer_t buffer,

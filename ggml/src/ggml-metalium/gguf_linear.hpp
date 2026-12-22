@@ -116,6 +116,19 @@ void gguf_linear_write(const gguf_linear_weight & w, const std::vector<const voi
 // words), to the GGUF bytes of its experts weights of n rows of k (plan->k) elements each.
 std::vector<uint8_t> gguf_linear_unplace(const gguf_linear_plan & plan, uint32_t experts, const std::vector<uint32_t> & words);
 
+// Where the records of one expert sit in its plan.banks * plan.page bytes of `records`: every (N tile, K group) once.
+struct gguf_record_at {
+    size_t byte;
+    uint32_t n, group;
+};
+std::vector<gguf_record_at> gguf_linear_record_map(const gguf_linear_plan & plan);
+size_t gguf_linear_record_bytes(ggml_type type);
+
+// A weight's records from the words read back from them, on one chip; formats without a level table.
+gguf_linear_weight gguf_linear_upload_words(tt::tt_metal::distributed::MeshDevice * device,
+                                            std::shared_ptr<const gguf_linear_plan> plan, uint32_t experts,
+                                            std::vector<uint32_t> words);
+
 // x: [1, 1, M, K] with M <= 32, BFLOAT16 TILE on the device; returns [1, 1, M, N] BFLOAT16 TILE, DRAM interleaved.
 ttnn::Tensor gguf_linear(const ttnn::Tensor & x, const gguf_linear_weight & w);
 
