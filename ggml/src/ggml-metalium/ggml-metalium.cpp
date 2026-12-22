@@ -10986,6 +10986,8 @@ struct metalium_trace_dispatch {
     // reservation with it. Common to give_back, refuse_capture, abandon_capture and tombstone_step.
     static void clear_trace(metalium_trace_exec_state & s) {
         s.captured = false;
+        s.l1_empty_at_capture = false;
+        s.l1_freed = false;
         s.trace_bytes = 0;
         s.replays = 0;
         s.pin_plan.clear();
@@ -11632,26 +11634,57 @@ struct metalium_trace_dispatch {
     }
 
     // The other captured traces of this runtime whose state keeps a result in L1 (an output it writes on every replay, a held
-    // output, an input anchor or a readback row), evicted before an eager or capture pass of this key.
+    // output, an input anchor or a readback row) give that L1 up before an eager or capture pass of this key, or a replay of it
+    // that needs an empty L1. They are evicted, or with GGML_METALIUM_TRACE_KEEP_ACROSS_PROMPTS=1 lose only the L1 results
+    // where the trace may be kept without them (trace-l1-guard.hpp).
     void release_l1_pinning_traces() {
+        static const bool keep = ggml_metalium_env_flag("GGML_METALIUM_TRACE_KEEP_ACROSS_PROMPTS");
         const auto in_l1 = [](const std::shared_ptr<ttnn::Tensor> & t) {
             return t != nullptr && t->storage_type() == ttnn::StorageType::DEVICE && t->buffer() != nullptr && t->buffer()->is_l1();
         };
-        const auto pins_l1 = [&](const metalium_trace_exec_state & s) {
-            return std::any_of(s.node_tensors.begin(), s.node_tensors.end(), in_l1) || std::any_of(s.held.begin(), s.held.end(), in_l1) ||
-                std::any_of(s.readback_rows.begin(), s.readback_rows.end(), in_l1) ||
-                std::any_of(s.pin_plan.begin(), s.pin_plan.end(), [&](const metalium_trace_pinned_input & p) { return in_l1(p.anchor); });
+        const auto holdings_of = [&](const metalium_trace_exec_state & s) {
+            ggml_metalium_trace_l1_holdings h;
+            h.empty_at_capture = s.l1_empty_at_capture;
+            h.held = std::count_if(s.held.begin(), s.held.end(), in_l1);
+            h.held_shared = std::count_if(s.held.begin(), s.held.end(), [&](const auto & t) { return in_l1(t) && t.use_count() > 1; });
+            h.bound = std::count_if(s.node_tensors.begin(), s.node_tensors.end(), in_l1) +
+                std::count_if(s.readback_rows.begin(), s.readback_rows.end(), in_l1) +
+                std::count_if(s.pin_plan.begin(), s.pin_plan.end(), [&](const metalium_trace_pinned_input & p) { return in_l1(p.anchor); });
+            return h;
         };
         bool finished = false;
         size_t evicted = 0;
         for(auto it = runtime->trace_exec_states.begin(); it != runtime->trace_exec_states.end();) {
-            if(&it->second == state || !it->second.captured || !pins_l1(it->second)) {
+            metalium_trace_exec_state & s = it->second;
+            // a freed state keeps nothing in L1
+            const ggml_metalium_trace_l1_release release = &s == state || !s.captured || s.l1_freed
+                ? ggml_metalium_trace_l1_release::nothing : ggml_metalium_trace_l1_release_for(keep, holdings_of(s));
+            if(release == ggml_metalium_trace_l1_release::nothing) {
                 ++it;
                 continue;
             }
             if(!finished) {
                 tt::tt_metal::distributed::Finish(mesh->mesh_command_queue());   // a replay of it may still be queued
                 finished = true;
+            }
+            if(release == ggml_metalium_trace_l1_release::free_and_keep) {
+                s.l1_freed = true;   // before the results go: a marked state replays only over an empty L1
+                const size_t freed = std::erase_if(s.held, in_l1);
+                if(runtime->l1_kept++ == 0) {
+                    metalium_log(GGML_LOG_LEVEL_INFO, "Metalium trace: key {:016x} is kept without its {} L1 results: key {:016x} needs the L1, and the trace replays "
+                        "again once L1 is empty (further ones are counted in l1_kept)", it->first, freed, graph_key);
+                }
+                print_l1_event(fmt::format("[trace l1 kept  ] key={:016x} freed={} before key={:016x}", it->first, freed, graph_key));
+                ++it;
+                continue;
+            }
+            if(release == ggml_metalium_trace_l1_release::give_back) {
+                give_back(s);
+                s.own_eager_pass = false;
+                runtime->l1_given_back++;
+                print_l1_event(fmt::format("[trace l1 given ] key={:016x} before key={:016x}", it->first, graph_key));
+                ++it;
+                continue;
             }
             it = metalium_trace_evict(mesh, runtime, it);
             evicted++;
@@ -11665,9 +11698,19 @@ struct metalium_trace_dispatch {
         }
     }
 
+    // One line per event where the per-pass lines go under GGML_METALIUM_TRACE_STATS, else at debug level.
+    static void print_l1_event(const std::string & line) {
+        if(ggml_metalium_trace_stats_to_stderr(g_debug_flags.print_trace_stats)) {
+            fmt::println(stderr, "{}", line);
+        } else {
+            metalium_log(GGML_LOG_LEVEL_DEBUG, "{}", line);
+        }
+    }
+
     // Start recording this pass: begin(), and a capture fault's retry.
     void arm_capture() {
         if(g_debug_flags.trace_verify) verify_print_stores("capture");
+        state->l1_empty_at_capture = !mesh->lowest_occupied_compute_l1_address().has_value();
         state->tid = ttnn::operations::trace::begin_trace_capture(mesh, std::nullopt);
         state->readback_rows.clear();
         capturing = true;
@@ -11756,15 +11799,18 @@ struct metalium_trace_dispatch {
             if(ggml_metalium_parse_trace_overlap(e.what(), overlap)) {
                 return recover_trace_overlap(e, recording, overlap);
             }
-            if(ggml_metalium_is_trace_program_miss(e.what()) && state->program_misses < ggml_metalium_trace_program_miss_retries) {
-                state->program_misses++;
+            const bool counts = ggml_metalium_trace_miss_counts(state->own_eager_pass);
+            if(ggml_metalium_is_trace_program_miss(e.what()) && (!counts || state->program_misses < ggml_metalium_trace_program_miss_retries)) {
+                state->program_misses += counts;
+                state->own_eager_pass = true;   // this pass runs eagerly
                 const int at = fault_node;
                 fault_node = -1;
                 undo_capture(recording);
-                metalium_log(GGML_LOG_LEVEL_DEBUG, "Metalium trace: capture of key {:016x} ({} nodes) loaded a program its eager pass did not compile{} ({} of {}); this pass runs eagerly and the next captures again",
+                metalium_log(GGML_LOG_LEVEL_DEBUG, "Metalium trace: capture of key {:016x} ({} nodes) loaded a program its eager pass did not compile{} ({}); this pass runs eagerly and the next captures again",
                     graph_key, graph->n_nodes,
                     at >= 0 ? fmt::format(" at node {} '{}' ({})", at, graph->nodes[at]->name, ggml_op_desc(graph->nodes[at])) : std::string(),
-                    state->program_misses, ggml_metalium_trace_program_miss_retries);
+                    counts ? fmt::format("{} of {}", state->program_misses, ggml_metalium_trace_program_miss_retries)
+                           : std::string("not counted: no eager pass since its trace was given back"));
                 return refuse_retry();
             }
             abandon_capture(e.what(), recording);
@@ -12418,8 +12464,10 @@ struct metalium_trace_dispatch {
             metalium_host_step("buffers_current");
             const bool same_lowerings = state->decode_lowerings == decode_lowerings;
             static const bool l1_guard = ggml_metalium_env_flag("GGML_METALIUM_TRACE_L1_GUARD", true);
-            const std::optional<uint64_t> l1_now = l1_guard ? std::optional<uint64_t>(mesh->lowest_occupied_compute_l1_address()) : std::nullopt;
-            const bool l1_current = !l1_guard || ggml_metalium_trace_l1_current(state->l1_lowest_at_capture, l1_now);
+            const bool l1_freed = state->l1_freed;
+            if(l1_freed) release_l1_pinning_traces();   // another trace that may be kept gives its L1 up first
+            const std::optional<uint64_t> l1_now = l1_guard || l1_freed ? std::optional<uint64_t>(mesh->lowest_occupied_compute_l1_address()) : std::nullopt;
+            const bool l1_current = ggml_metalium_trace_l1_replays(l1_freed, l1_guard, state->l1_lowest_at_capture, l1_now);
             metalium_host_step("l1_guard");
             const metalium_host_phases::clock::time_point injecting = g_debug_flags.print_trace_stats
                 ? metalium_host_phases::clock::now() : metalium_host_phases::clock::time_point{};
@@ -12469,7 +12517,7 @@ struct metalium_trace_dispatch {
             // addresses, the next one on new lowerings, after this eager pass ran them.
             if(!current) {
                 metalium_log(GGML_LOG_LEVEL_DEBUG, "Metalium trace: key {:016x} outlived the reset of a buffer it read, capturing it again", graph_key);
-            } else if(!l1_current) {
+            } else if(!l1_current && !l1_freed) {
                 // The first of a runtime at INFO with what it means, the rest at DEBUG: on a mesh every collective's first
                 // call for a new shape (a new prompt length) moves the L1 floor, so a long-lived server recaptures routinely.
                 const ggml_log_level level = runtime->l1_recaptures++ == 0 ? GGML_LOG_LEVEL_INFO : GGML_LOG_LEVEL_DEBUG;
@@ -12483,8 +12531,14 @@ struct metalium_trace_dispatch {
                     "the trace given back", graph_key, graph->n_nodes, metalium_decode_lowerings_text(decode_lowerings),
                     metalium_decode_lowerings_text(state->decode_lowerings));
             }
+            const bool l1_busy = l1_freed && !l1_current;
+            if(l1_busy) {
+                runtime->l1_busy++;
+                print_l1_event(fmt::format("[trace l1 busy  ] key={:016x} live={}", graph_key, metalium_l1_live_reserve(mesh)));
+            }
             tt::tt_metal::distributed::Finish(mesh->mesh_command_queue());
             give_back(*state);
+            if(l1_busy) state->own_eager_pass = false;   // an op that plans from the free L1 may ask for another program
             if(unchanged) metalium_trace_graph_props(cgraph, props);   // the capture that follows keeps them
         }
         // The node loop of this pass reads and fills the state's constant rows (ARANGE rows, SSM_CONV selectors, GDN constants,
@@ -12527,6 +12581,7 @@ struct metalium_trace_dispatch {
         }
         if(g_debug_flags.trace_verify) verify_print_stores("eager");
         state->eager_store_generation = g_metalium_store_generation;
+        state->own_eager_pass = true;
         state->eager_decode_lowerings = decode_lowerings;
         state->inert_nodes.clear();   // this pass's node loop names the nodes its fusions fold away
         if(!state->capture_refused && !state->tombstoned()) {

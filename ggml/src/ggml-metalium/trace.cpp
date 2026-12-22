@@ -801,10 +801,11 @@ void metalium_backend_runtime_free(MetaliumBackendRuntime * runtime) {
             g_metalium_row_bucket_refused.load());
     }
     if(g_metalium_trace_enabled) {
-        metalium_log(GGML_LOG_LEVEL_DEBUG, "Metalium trace summary: passes eager={} capture={} recapture={} replay={} abandoned={} refused={} evicted={} tombstoned={} overlap_evictions={} slot_evictions={} slot_refusals={} slot_misses={} l1_recaptures={} l1_pin_evictions={}",
+        metalium_log(g_debug_flags.print_trace_stats ? GGML_LOG_LEVEL_INFO : GGML_LOG_LEVEL_DEBUG, "Metalium trace summary: passes eager={} capture={} recapture={} replay={} abandoned={} refused={} evicted={} tombstoned={} overlap_evictions={} slot_evictions={} slot_refusals={} slot_misses={} l1_recaptures={} l1_pin_evictions={} l1_kept={} l1_given_back={} l1_busy={}",
             runtime->eager_passes, runtime->captures, runtime->recaptures, runtime->replays, runtime->abandoned_captures,
             runtime->refused_captures, runtime->evicted_traces, runtime->tombstoned_keys, runtime->overlap_evictions,
-            runtime->slot_evictions, runtime->slot_refusals, runtime->slot_misses, runtime->l1_recaptures, runtime->l1_pin_evictions);
+            runtime->slot_evictions, runtime->slot_refusals, runtime->slot_misses, runtime->l1_recaptures, runtime->l1_pin_evictions,
+            runtime->l1_kept, runtime->l1_given_back, runtime->l1_busy);
         metalium_log(GGML_LOG_LEVEL_DEBUG, "Metalium readback summary: device routes={} page fallbacks={}",
             g_metalium_readback_device_routes.load(), g_metalium_readback_page_fallbacks.load());
         const ggml_metalium_moe_compute_census moe = ggml_metalium_moe_compute_counts();
