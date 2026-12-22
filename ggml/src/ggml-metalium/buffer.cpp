@@ -1274,6 +1274,9 @@ void ggml_backend_metalium_buffer_set_tensor_impl(ggml_backend_buffer_t buffer,
         size = ggml_nbytes(tensor);
     }
     GGML_ASSERT(offset == 0);
+    if(ggml_metalium_stack_only_packed(meta)) {
+        ggml_metalium_moe_compute_restore(meta);   // a captured trace would go on reading the layer's packed weights
+    }
 
     // GGML_METALIUM_TP: a weight split at upload goes up as each chip's shard of the converted host rows
     const ggml_metalium_tp_upload tp = metalium_tp_upload(bufctx->device.get(), tensor);
