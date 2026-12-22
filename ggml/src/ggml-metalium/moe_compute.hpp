@@ -5,10 +5,11 @@
 // The routed MoE FFN of a layer (moe-ffn.hpp ggml_metalium_moe_ffn) as ttnn::experimental::moe_compute calls on one chip
 // (its SingleCluster path: a cluster axis of extent 1 writes the k rows of every token, [k, T, H]) and the weighted sum
 // of the rows by the router weights. The expert weights are packed once into the op's layout from the BFLOAT4_B expert
-// stacks (moe-compute-pack.hpp), tile for tile, in place of the stacks, and shared by the stacks' leaves. Over a
-// tensor-parallel split on a 1xN mesh (a site read through its shadow's reduce_scatter, ggml_metalium_moe_ffn::collective)
-// each chip packs its own slice of every expert and runs the op over it (the mapping names every expert on every chip),
-// sums its partial rows with the router weights, and the split's collective reduces the chips' sums.
+// stacks (moe-compute-pack.hpp), tile for tile, or from their GGUF records (moe-gguf-records.hpp), bit for bit, in place of
+// the stacks, and shared by the stacks' leaves. Over a tensor-parallel split on a 1xN mesh (a site read through its shadow's
+// reduce_scatter, ggml_metalium_moe_ffn::collective) each chip packs its own slice of every expert and runs the op over it
+// (the mapping names every expert on every chip), sums its partial rows with the router weights, and the split's collective
+// reduces the chips' sums.
 
 #include "moe-ffn.hpp"
 
@@ -21,9 +22,9 @@ struct ggml_backend_metalium_context;
 struct ggml_tensor_extra_metalium;
 
 // Why this device does not run a matched FFN as moe_compute, or nullptr: the chip (Blackhole; one chip, or a 1xN mesh
-// under a tensor-parallel split without expert biases), the stacks' device form (BFLOAT4_B expert stacks of the site's
-// shapes, held whole on one chip or as each chip's shard of the split, or their current packed weights), the op's layout
-// of the shape, and the DRAM the packed weights take beside the stacks while they are built.
+// under a tensor-parallel split without expert biases), the stacks' device form (BFLOAT4_B expert stacks or, on one chip,
+// GGUF records of the site's shapes, held whole on one chip or as each chip's shard of the split, or their current packed
+// weights), the op's layout of the shape, and the DRAM the packed weights take beside the stacks while they are built.
 const char * ggml_metalium_moe_compute_device_refusal(const ttnn::IDevice * device, const ggml_metalium_moe_ffn & site);
 
 // The site's weighted slot sum plus `term` where given ([1, 1, T, H] TILE), [1, 1, T, H] in `dtype`: the packed weights
@@ -32,7 +33,7 @@ const char * ggml_metalium_moe_compute_device_refusal(const ttnn::IDevice * devi
 ttnn::Tensor ggml_metalium_moe_compute(ggml_backend_metalium_context * ctx, const ggml_metalium_moe_ffn & site,
                                        const std::optional<ttnn::Tensor> & term, tt::tt_metal::DataType dtype);
 
-// An expert stack whose tiles live only in its layer's packed weights back in its [1, E, K, N] form, with the layer's
+// An expert stack that lives only in its layer's packed weights back in its [1, E, K, N] form or GGUF records, with the layer's
 // other dropped stacks, on an eager pass (under capture it throws, and the capture is redone eagerly); the packed weights
 // go. Nothing where the leaf holds no packed weights.
 void ggml_metalium_moe_compute_restore(ggml_tensor_extra_metalium * meta);

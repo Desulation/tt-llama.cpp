@@ -2068,6 +2068,38 @@ void gguf_linear_write(const gguf_linear_weight & w, const std::vector<const voi
     ttnn::copy_to_device(host_records(device, pack_records(p, p.type, shards, n, k, experts, label, threads)), records);
 }
 
+size_t gguf_linear_record_bytes(ggml_type type) {
+    const gguf_format & f = *gguf_format_of(type);
+    return f.scale_rows * 64 + f.G / f.cpp * f.code_bytes;
+}
+
+std::vector<gguf_record_at> gguf_linear_record_map(const gguf_linear_plan & p) {
+    const size_t gbytes = gguf_linear_record_bytes(p.type), groups = p.k / 32 / gguf_format_of(p.type)->G;
+    std::vector<gguf_record_at> records;
+    std::vector<uint8_t> seen(p.n / 32 * groups, 0);
+    for (size_t i = 0; i < p.cores.size(); i++) {
+        size_t at = size_t(p.bank[i]) * p.page + p.offset[i];
+        for (const gguf_segment & s : p.segments[i]) {
+            for (uint32_t g = s.k0; g < s.k1; g++, at += gbytes) {
+                seen[size_t(s.n) * groups + g]++;
+                records.push_back({at, s.n, g});
+            }
+        }
+    }
+    TT_FATAL(std::all_of(seen.begin(), seen.end(), [](uint8_t c) { return c == 1; }),
+             "gguf_linear: the placement does not hold each item once");
+    return records;
+}
+
+gguf_linear_weight gguf_linear_upload_words(distributed::MeshDevice * device, std::shared_ptr<const gguf_linear_plan> plan,
+                                            uint32_t experts, std::vector<uint32_t> words) {
+    const gguf_linear_plan & p = *plan;
+    TT_FATAL(gguf_level_table(p.type).empty() && words.size() == size_t(experts) * p.banks * p.page / 4,
+             "gguf_linear: {} words of {} records for {} experts", words.size(), ggml_type_name(p.type), experts);
+    const Tensor host(HostBuffer(std::move(words)), row_major(experts * p.banks, p.page / 4));
+    return gguf_linear_weight{std::move(plan), host.to_device(device), std::nullopt, experts};
+}
+
 std::vector<uint8_t> gguf_linear_unplace(const gguf_linear_plan & p, uint32_t experts, const std::vector<uint32_t> & words) {
     const gguf_format & f = *gguf_format_of(p.type);
     TT_FATAL(gguf_unpack_refusal(p.type) == nullptr, "gguf_linear: no readback for {}: {}", ggml_type_name(p.type),

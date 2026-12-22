@@ -976,7 +976,7 @@ std::shared_ptr<ttnn::Tensor> realize_ggml_view_impl(const ggml_tensor* tensor)
         }
         return meta->tensor;
     }
-    if(meta != nullptr && meta->expert_stack == nullptr && meta->moe_compute != nullptr) {
+    if(ggml_metalium_stack_only_packed(meta)) {
         ggml_metalium_moe_compute_restore(meta);   // a stack whose tiles live in its layer's moe_compute weights
     }
     if(meta != nullptr && meta->expert_stack != nullptr) {

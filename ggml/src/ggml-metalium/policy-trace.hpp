@@ -402,6 +402,13 @@ inline bool ggml_metalium_parse_dram_out_of_memory(std::string_view what, ggml_m
     return true;
 }
 
+// Whether an eager pass that holds `held` L1 results to its end gives them back when an op fails with `what`. Not on a DRAM
+// refusal: L1 makes no room there, and the eviction recovery takes it.
+inline bool ggml_metalium_warmup_l1_gives_back(std::string_view what, size_t held) {
+    ggml_metalium_dram_request request;
+    return held != 0 && !ggml_metalium_parse_dram_out_of_memory(what, request);
+}
+
 // Trace command buffer below a DRAM high water mark. With trace_region_size 0 a capture's mark is the highest end, per
 // bank, of every DRAM buffer allocated or freed between begin_mesh_trace and end_mesh_trace (buffers allocated before
 // included); MeshTrace::populate_mesh_buffer places the command buffer top-down and refuses it below the capture's own
