@@ -1703,6 +1703,9 @@ struct metalium_trace_exec_state {
     uint64_t last_used = 0;                     ///< Runtime pass serial of the latest pass; eviction retires the least recent.
     bool captured = false;                      ///< Whether the trace has been captured (=> replay).
     std::optional<uint64_t> l1_lowest_at_capture;   ///< The lowest live L1 address when the trace was captured (trace-l1-guard.hpp).
+    bool l1_empty_at_capture = false;           ///< Nothing was live in L1 when the capture began.
+    bool l1_freed = false;                      ///< The trace's L1 results were freed and the trace kept: it replays only over an empty L1 (trace-l1-guard.hpp).
+    bool own_eager_pass = true;                 ///< False from a give-back for L1 until the key's next eager pass: a program miss is expected then.
     bool capture_refused = false;               ///< A capture of this content failed under the allocator; every pass runs eagerly.
     bool room_lent = false;                     ///< Captured on lent room (trace-room.hpp): a step short of its room evicts it.
     uint32_t program_misses = 0;                ///< Captures of this content that loaded a program its eager pass had not compiled (ggml_metalium_is_trace_program_miss).
@@ -2119,6 +2122,11 @@ struct MetaliumBackendRuntime {
     uint64_t slot_misses = 0;
     uint64_t l1_pin_evictions = 0;   ///< Retained traces keeping results in L1 released before another key's eager or capture pass.
     uint64_t l1_recaptures = 0;   ///< Replays refused because a live L1 buffer lies below the one at the capture (trace-l1-guard.hpp).
+    // GGML_METALIUM_TRACE_KEEP_ACROSS_PROMPTS: traces kept with their L1 results freed, traces given back because that is not
+    // safe for them, and replays of a freed trace refused because something was live in L1.
+    uint64_t l1_kept = 0;
+    uint64_t l1_given_back = 0;
+    uint64_t l1_busy = 0;
     metalium_trace_window last_window;   // the latest capture window this runtime closed (the slot's test hook)
     uint64_t input_copies = 0;
     uint64_t producer_copies = 0;
