@@ -1260,6 +1260,17 @@ inline bool ggml_metalium_depth_mix_rows_admits(
         reason != nullptr ? reason : &unused);
 }
 
+inline bool ggml_metalium_rel_bias_rows_admits(
+        ggml_metalium_arch_switch switch_setting,
+        const ggml_metalium_admission & admission,
+        const char ** reason)
+{
+    const char * unused = nullptr;
+    return ggml_metalium_arch_switch_admits(switch_setting, ggml_metalium_arch_path::rel_bias_rows, admission,
+        "the prompt-chunk relative-position mask program is switched off (GGML_METALIUM_REL_BIAS_ROWS=0)",
+        reason != nullptr ? reason : &unused);
+}
+
 inline bool ggml_metalium_norm_narrow_handoff_admits(
         ggml_metalium_arch_switch switch_setting,
         const ggml_metalium_admission & admission,

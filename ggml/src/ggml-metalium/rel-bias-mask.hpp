@@ -186,3 +186,120 @@ inline bool ggml_metalium_rel_bias_fold(ggml_metalium_rel_bias_mask_site & site,
     site.fold_r = r;
     return true;
 }
+
+// The same mask over a prompt chunk (T >= 2 tokens, one stream), the table's product included:
+//   table = MUL_MAT(PAD(w [K, Pw], one or more zero rows) | w, r [K, H, T])     [P, H, T]
+//   t     = SUB(table, RESHAPE(sinks [H, T], [1, H, T]))
+//   kq_b  = CONT(PERMUTE(RESHAPE(GET_ROWS(CONT(PERMUTE(t, 1, 0, 2, 3)), ids [n, T]), [H, n, T, 1]), 2, 0, 1, 3))
+//   root  = ADD(kq_b, mask [n, T, 1, 1])                                        [n, T, H, 1]
+//   root[j, t, h] = sum_k w[k, ids[j, t]] r[k, h, t] - sinks[h, t] + mask[j, t], the sum 0 where ids[j, t] >= Pw
+// The rel_bias_rows path (rel_bias_rows.hpp) writes the root in one program; every node from the product to kq_b becomes
+// inert. The PAD, a kept weight, does not.
+inline constexpr int64_t ggml_metalium_rel_bias_rows_max_heads = 32, ggml_metalium_rel_bias_rows_max_features = 31,
+                         ggml_metalium_rel_bias_rows_max_distances = 2047;
+
+struct ggml_metalium_rel_bias_rows_site {
+    ggml_tensor * root   = nullptr;
+    ggml_tensor * w      = nullptr;   // [K, Pw] F32
+    ggml_tensor * r      = nullptr;   // [K, H, T] F32
+    ggml_tensor * sinks  = nullptr;   // [H, T] F32
+    ggml_tensor * ids    = nullptr;   // [n, T] I32
+    ggml_tensor * mask   = nullptr;   // [n, T] F32
+    ggml_tensor * padded = nullptr;   // the product's src0: the PAD of w, or w
+    std::vector<ggml_tensor *> kill;
+};
+
+// `uses(t)`: the readers of t in the whole graph.
+inline std::optional<ggml_metalium_rel_bias_rows_site> ggml_metalium_match_rel_bias_rows(
+        ggml_tensor * root, const std::function<int(const ggml_tensor *)> & uses)
+{
+    const auto shape = [](const ggml_tensor * t, int64_t a, int64_t b, int64_t c) {
+        return t->ne[0] == a && t->ne[1] == b && t->ne[2] == c && t->ne[3] == 1;
+    };
+    const auto operand = [](const ggml_tensor * t, ggml_type type) {
+        return t != nullptr && t->type == type && ggml_is_contiguous(t);
+    };
+    // a node of the chain: op, read once, no graph output
+    const auto inner = [&](const ggml_tensor * t, ggml_op op) {
+        return t != nullptr && t->op == op && uses(t) == 1 && (t->flags & GGML_TENSOR_FLAG_OUTPUT) == 0;
+    };
+    if (root == nullptr || root->op != GGML_OP_ADD || !operand(root, GGML_TYPE_F32) || root->ne[1] < 2 || root->ne[3] != 1) {
+        return std::nullopt;
+    }
+    const int64_t n = root->ne[0], T = root->ne[1], H = root->ne[2];
+    if (n % 32 != 0 || H > ggml_metalium_rel_bias_rows_max_heads) {
+        return std::nullopt;
+    }
+    for (int order = 0; order < 2; ++order) {
+        ggml_tensor * kq_b = root->src[order];
+        ggml_tensor * mask = root->src[1 - order];
+        if (!inner(kq_b, GGML_OP_CONT) || !shape(kq_b, n, T, H) || !operand(mask, GGML_TYPE_F32) || !shape(mask, n, T, 1)) {
+            continue;
+        }
+        ggml_tensor * perm = kq_b->src[0];
+        if (!inner(perm, GGML_OP_PERMUTE) || !ggml_metalium_rel_bias_permuted(perm, 2, 0, 1, 3)) {
+            continue;
+        }
+        ggml_tensor * shaped = perm->src[0];
+        if (!inner(shaped, GGML_OP_RESHAPE) || !shape(shaped, H, n, T)) {
+            continue;
+        }
+        ggml_tensor * gather = shaped->src[0];
+        if (!inner(gather, GGML_OP_GET_ROWS) || !shape(gather, H, n, T) || gather->type != GGML_TYPE_F32) {
+            continue;
+        }
+        ggml_tensor * rows = gather->src[0];
+        ggml_tensor * ids = gather->src[1];
+        if (!inner(rows, GGML_OP_CONT) || !operand(ids, GGML_TYPE_I32) || !shape(ids, n, T, 1)) {
+            continue;
+        }
+        ggml_tensor * rperm = rows->src[0];
+        if (!inner(rperm, GGML_OP_PERMUTE) || !ggml_metalium_rel_bias_permuted(rperm, 1, 0, 2, 3)) {
+            continue;
+        }
+        ggml_tensor * t = rperm->src[0];
+        if (!inner(t, GGML_OP_SUB) || t->type != GGML_TYPE_F32) {
+            continue;
+        }
+        ggml_tensor * mm = t->src[0];
+        ggml_tensor * sinks_shaped = t->src[1];
+        if (!inner(mm, GGML_OP_MUL_MAT) || mm->type != GGML_TYPE_F32 || !inner(sinks_shaped, GGML_OP_RESHAPE) ||
+            !shape(sinks_shaped, 1, H, T)) {
+            continue;
+        }
+        ggml_tensor * sinks = sinks_shaped->src[0];
+        ggml_tensor * padded = mm->src[0];
+        ggml_tensor * r = mm->src[1];
+        if (!operand(sinks, GGML_TYPE_F32) || !shape(sinks, H, T, 1) || padded == nullptr || !operand(r, GGML_TYPE_F32) ||
+            !shape(mm, padded->ne[1], H, T)) {
+            continue;
+        }
+        ggml_tensor * w = padded;
+        if (padded->op == GGML_OP_PAD) {
+            const int32_t * pads = (const int32_t *) padded->op_params;   // before, after a dimension; then circular
+            bool end_rows = true;
+            for (int i = 0; i < 9; ++i) {
+                end_rows = end_rows && (i == 3 || pads[i] == 0);
+            }
+            if (!end_rows) {
+                continue;
+            }
+            w = padded->src[0];
+        }
+        if (!operand(w, GGML_TYPE_F32) || !shape(w, w->ne[0], w->ne[1], 1) || !shape(r, w->ne[0], H, T) ||
+            w->ne[0] > ggml_metalium_rel_bias_rows_max_features || w->ne[1] > ggml_metalium_rel_bias_rows_max_distances) {
+            continue;
+        }
+        ggml_metalium_rel_bias_rows_site site;
+        site.root = root;
+        site.w = w;
+        site.r = r;
+        site.sinks = sinks;
+        site.ids = ids;
+        site.mask = mask;
+        site.padded = padded;
+        site.kill = { mm, sinks_shaped, t, rperm, rows, gather, shaped, perm, kq_b };
+        return site;
+    }
+    return std::nullopt;
+}
