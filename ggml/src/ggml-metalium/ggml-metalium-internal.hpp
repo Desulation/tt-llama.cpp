@@ -1630,7 +1630,7 @@ void ggml_backend_metalium_buffer_get_tensor_impl(ggml_backend_buffer_t buffer,
                                                 void *data, size_t offset,
                                                 size_t size);
 extern std::atomic<uint64_t> g_metalium_unexpected_ooms;
-size_t metalium_dram_bytes(ttnn::MeshDevice & device);
+size_t metalium_dram_bytes(ttnn::IDevice & device);
 size_t metalium_buffer_capacity_bytes(ttnn::MeshDevice & device);
 size_t metalium_buffer_bytes_held_locked(const ttnn::MeshDevice * device);
 ggml_backend_buffer_type_t ggml_backend_metalium_buffer_type(ggml_backend_dev_t dev);
@@ -1851,12 +1851,9 @@ struct metalium_program_cache_state {
 };
 
 // The allocator's measured counterpart of the footprint model above: the DRAM the allocator has handed out is read when a graph's
-// compute begins (what is resident: weights, caches, retained traces) and after every eager op, and the largest excess over
-// the resident bytes in any graph is the measured peak. Replays are not sampled.
-struct metalium_dram_high_water {
-    uint64_t graph_start = 0;   // allocated when the graph in flight began
-    uint64_t in_graph = 0;      // the largest excess over graph_start seen in the graph in flight
-    uint64_t peak = 0;          // the largest in_graph of any graph so far
+// compute begins (what is resident: weights, caches, retained traces) and after every eager op that could have raised the record,
+// and the largest excess over the resident bytes in any graph is the measured peak. Replays are not sampled.
+struct metalium_dram_high_water : ggml_metalium_dram_high_water {
     uint64_t reported = 0;      // graph_start when last printed
 };
 
