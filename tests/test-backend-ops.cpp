@@ -7787,6 +7787,115 @@ struct test_rel_bias_mask : public test_case {
     }
 };
 
+// The same mask over a prompt chunk (T >= 2 tokens) in Inkling 2's build: the table from the padded bias weight, one gather per token.
+// form: 0 the model's; 1 kq_b also read by a second node; 2 two streams; 3 no PAD. Forms 1 and 2 are not one rel_bias_rows program.
+// ids: 0 random; 1 the distances to the cells of a ring that wrapped once, some cells empty.
+// mask: 0 -inf where the token does not see the cell, else 0; 1 finite; 2 finite with a random third at -inf.
+struct test_rel_bias_rows : public test_case {
+    const int64_t n_head;
+    const int64_t k_rel;
+    const int64_t n_pos;
+    const int64_t n_kv;
+    const int64_t n_tokens;
+    const int ids;
+    const int mask;
+    const int form;
+    ggml_tensor * ids_t  = nullptr;
+    ggml_tensor * mask_t = nullptr;
+    std::vector<ggml_tensor *> outs;
+
+    test_rel_bias_rows(int64_t n_head = 24, int64_t k_rel = 16, int64_t n_pos = 1024, int64_t n_kv = 256, int64_t n_tokens = 32,
+                       int ids = 0, int mask = 0, int form = 0)
+        : n_head(n_head), k_rel(k_rel), n_pos(n_pos), n_kv(n_kv), n_tokens(n_tokens), ids(ids), mask(mask), form(form) {}
+
+    std::string vars() override { return VARS_TO_STR8(n_head, k_rel, n_pos, n_kv, n_tokens, ids, mask, form); }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "REL_BIAS_ROWS";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return outs; }
+
+    // the per-op chain measured 2.2e-5 on Blackhole, 4.1e-5 with GGML_METALIUM_PRECISE=1
+    double max_nmse_err() override { return 5e-5; }
+
+    // the NMSE of the finite entries: over a matching -inf it is NaN, which passes any limit
+    double err(const float * a, const float * b, size_t n) override {
+        std::vector<float> fa, fb;
+        for (size_t i = 0; i < n; ++i) {
+            if (!isinf_or_max(a[i])) {
+                fa.push_back(a[i]);
+                fb.push_back(b[i]);
+            }
+        }
+        return fa.empty() ? 1.0 : nmse(fa.data(), fb.data(), fa.size());
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t != ids_t && t != mask_t) {
+                init_tensor_uniform(t, -4.0f, 4.0f);
+            }
+        }
+        std::vector<int32_t> id(n_kv * n_tokens);
+        std::vector<float> m(n_kv * n_tokens);
+        const int64_t n_rows = form == 3 ? n_pos : n_pos + 1;
+        const int64_t head = n_kv / 2;   // the ring's next cell: the cells before it hold the newest positions
+        for (int64_t t = 0; t < n_tokens; ++t) {
+            for (int64_t j = 0; j < n_kv; ++j) {
+                const int64_t i = t * n_kv + j;
+                bool seen = j <= n_kv - n_tokens + t;
+                if (ids == 1) {
+                    const int64_t dist = (n_kv + head - n_tokens + t) - (j < head ? n_kv + j : j);
+                    seen = dist >= 0 && j % 8 != 5;
+                    id[i] = seen && dist < n_pos ? dist : n_pos;
+                } else {
+                    id[i] = rand() % n_rows;
+                }
+                if (mask == 0) {
+                    m[i] = seen ? 0.0f : -INFINITY;
+                } else {
+                    m[i] = mask == 2 && rand() % 3 == 0 ? -INFINITY : 4.0f * rand() / (float) RAND_MAX - 2.0f;
+                }
+            }
+        }
+        ggml_backend_tensor_set(ids_t, id.data(), 0, ggml_nbytes(ids_t));
+        ggml_backend_tensor_set(mask_t, m.data(), 0, ggml_nbytes(mask_t));
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t n_stream = form == 2 ? 2 : 1;
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k_rel, n_pos);
+        ggml_set_name(w, "w");
+        ggml_tensor * r = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k_rel, n_head, n_tokens);
+        ggml_set_name(r, "r");
+        ggml_tensor * sinks = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_head, n_tokens);
+        ggml_set_name(sinks, "sinks");
+        ids_t = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv, n_tokens);
+        ggml_set_name(ids_t, "rel_pos");
+        mask_t = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n_kv, n_tokens / n_stream, 1, n_stream);
+        ggml_set_name(mask_t, "mask");
+        ggml_tensor * table = ggml_mul_mat(ctx, form == 3 ? w : ggml_pad(ctx, w, 0, 1, 0, 0), ggml_scale(ctx, r, 1.0f));
+        ggml_set_name(table, "table");
+        ggml_tensor * t = ggml_sub(ctx, table, ggml_reshape_3d(ctx, ggml_scale(ctx, sinks, 1.0f), 1, n_head, n_tokens));
+        t = ggml_cont(ctx, ggml_permute(ctx, t, 1, 0, 2, 3));
+        ggml_tensor * kq_b = ggml_reshape_4d(ctx, ggml_get_rows(ctx, t, ids_t), n_head, n_kv, n_tokens / n_stream, n_stream);
+        kq_b = ggml_cont(ctx, ggml_permute(ctx, kq_b, 2, 0, 1, 3));
+        ggml_set_name(kq_b, "kq_b");
+        ggml_tensor * out = ggml_add(ctx, kq_b, mask_t);
+        ggml_set_name(out, "out");
+        outs = { out };
+        if (form == 1) {
+            outs.push_back(ggml_scale(ctx, kq_b, 2.0f));
+            return ggml_add(ctx, out, outs.back());
+        }
+        return out;
+    }
+};
+
 // Inkling 2's per-head norm clip at one token: each head's row (optionally scaled by a [D] row or a [D, H] plane) scaled
 // down to an L2 norm of at most the threshold; the heads come from one projection row.
 struct test_head_clip : public test_case {
@@ -13724,6 +13833,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_rel_bias_mask(24, 1025, 4096));
     test_cases.emplace_back(new test_rel_bias_mask(8, 100, 64));
     test_cases.emplace_back(new test_rel_bias_mask(24, 1025, 256, 16));
+    // (H, K, Pw, n, T, ids, mask, form). The sizes go up and down in one process: a cached program must serve the next T and n
+    for (auto [h, k, pw, n, t, ids, mask, form] : std::vector<std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t, int, int, int>>{
+             {24, 16, 1024, 256, 2, 0, 0, 0},    {24, 16, 1024, 256, 31, 0, 1, 0},   {24, 16, 1024, 256, 32, 1, 0, 0},
+             {24, 16, 1024, 512, 33, 0, 2, 0},   {24, 16, 1024, 1024, 408, 1, 0, 0}, {24, 16, 1024, 1536, 512, 1, 0, 0},
+             {24, 16, 1024, 64, 3, 0, 1, 0},     {24, 16, 1024, 4096, 64, 1, 0, 0},  {8, 16, 99, 64, 37, 0, 1, 0},
+             {32, 31, 64, 96, 64, 0, 2, 0},      {5, 7, 40, 32, 65, 0, 1, 0},        {8, 16, 96, 64, 33, 0, 1, 3},
+             {24, 16, 1024, 256, 32, 0, 0, 1},   {24, 16, 1024, 256, 64, 0, 0, 2}}) {
+        test_cases.emplace_back(new test_rel_bias_rows(h, k, pw, n, t, ids, mask, form));
+    }
     for (auto [d, h] : std::vector<std::pair<int64_t, int64_t>>{{128, 24}, {128, 8}, {64, 32}, {256, 16}}) {
         test_cases.emplace_back(new test_heads_gate(d, h));
     }

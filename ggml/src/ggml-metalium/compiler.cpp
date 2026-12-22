@@ -24,6 +24,7 @@
 #include "ctrl_tail.hpp"
 #include "depth_mix.hpp"
 #include "depth_mix_rows.hpp"
+#include "rel_bias_rows.hpp"
 #include "depth-mix.hpp"
 #include "norm_concat.hpp"
 #include "ctrl_gate.hpp"
@@ -3169,6 +3170,111 @@ private:
     }
 };
 
+// t as a program operand in `shape`: 32 x 32 tiles, DRAM interleaved, FLOAT32 or BFLOAT16 (no program where it is held so)
+static ttnn::Tensor metalium_dram_tile_operand(const ggml_tensor * t, const ttnn::Shape & shape) {
+    using tt::tt_metal::DataType;
+    using tt::tt_metal::Layout;
+    ttnn::Tensor x = ttnn::reshape(*realize_ggml_view(t), shape);
+    if (x.layout() == Layout::TILE && (x.tensor_spec().tile().get_height() != tt::constants::TILE_HEIGHT ||
+                                       x.tensor_spec().tile().get_width() != tt::constants::TILE_WIDTH)) {
+        x = ttnn::to_layout(x, Layout::ROW_MAJOR);
+    }
+    if (x.layout() != Layout::TILE) {
+        x = ttnn::to_layout(x, Layout::TILE);
+    }
+    if (x.is_sharded() || x.buffer() == nullptr || !x.buffer()->is_dram()) {
+        x = ttnn::to_memory_config(x, ttnn::DRAM_MEMORY_CONFIG);
+    }
+    if (x.dtype() == DataType::BFLOAT8_B || x.dtype() == DataType::BFLOAT4_B) {
+        x = ttnn::typecast(x, DataType::BFLOAT16);
+    } else if (x.dtype() != DataType::FLOAT32 && x.dtype() != DataType::BFLOAT16) {
+        x = ttnn::typecast(x, DataType::FLOAT32);
+    }
+    return x;
+}
+
+// GGML_METALIUM_REL_BIAS_ROWS, tri-state: unset takes the device's verdict of the rel_bias_rows path, 1 builds a prompt chunk's
+// relative-position mask as one rel_bias_rows program, 0 runs the op chain. The chain must be on the card first: past 1,920
+// cells its GET_ROWS also needs GGML_METALIUM_WIDE_GATHER=1.
+static const ggml_metalium_arch_switch g_rel_bias_rows_switch = ggml_metalium_env_switch("GGML_METALIUM_REL_BIAS_ROWS");
+
+// The mask of RelBiasMaskLowering over a prompt chunk (rel-bias-mask.hpp, ggml_metalium_match_rel_bias_rows) as one
+// rel_bias_rows program (rel_bias_rows.hpp), the table's product included: every node from it to kq_b is inert.
+class RelBiasRowsLowering final : public FusionLoweringBase {
+public:
+    using Site = ggml_metalium_rel_bias_rows_site;
+
+    std::string_view name() const override { return "rel_bias_rows"; }
+    std::optional<FusionCandidate> matchFusion(ggml_tensor * node, const FusionFacts & facts,
+                                               MetaliumFusionSites & sites) const override {
+        GGML_UNUSED(sites);
+        const std::optional<Site> site = match(node, facts);
+        if (!site) {
+            return std::nullopt;
+        }
+        FusionCandidate candidate;
+        candidate.kill_requests = site->kill;
+        candidate.root_reads = { site->w, site->padded, site->r, site->sinks, site->ids };
+        return candidate;
+    }
+    bool bindFusion(ggml_tensor * node, const FusionFacts & facts, MetaliumFusionSites & sites) const override {
+        std::optional<Site> site = match(node, facts);
+        if (!site) {
+            return false;
+        }
+        sites.bind<Site>(node, std::move(*site));
+        return true;
+    }
+    bool lowerFusion(ggml_backend_metalium_context * ctx, ggml_tensor * node, MetaliumFusionSites & sites) const override {
+        const Site * site = sites.find<Site>(node);
+        return site != nullptr && apply(ctx, *site);
+    }
+
+private:
+    static std::optional<Site> match(ggml_tensor * node, const FusionFacts & facts) {
+        if (facts.admission == nullptr ||
+            !ggml_metalium_rel_bias_rows_admits(g_rel_bias_rows_switch, *facts.admission, nullptr)) {
+            return std::nullopt;
+        }
+        return ggml_metalium_match_rel_bias_rows(node, [&](const ggml_tensor * t) { return facts.readers(t); });
+    }
+
+    bool apply(ggml_backend_metalium_context * ctx, const Site & site) const {
+        using tt::tt_metal::DataType;
+        using tt::tt_metal::Layout;
+        GGML_METALIUM_OP_SANITY_CHECK(site.root);
+        const uint32_t n = (uint32_t) site.root->ne[0], T = (uint32_t) site.root->ne[1], H = (uint32_t) site.root->ne[2];
+        const uint32_t K = (uint32_t) site.w->ne[0], Pw = (uint32_t) site.w->ne[1];
+        const ttnn::Tensor w = metalium_dram_tile_operand(site.w, ttnn::Shape({1, 1, Pw, K}));
+        const ttnn::Tensor r = metalium_dram_tile_operand(site.r, ttnn::Shape({1, T, H, K}));
+        const ttnn::Tensor sinks = metalium_dram_tile_operand(site.sinks, ttnn::Shape({1, 1, T, H}));
+        const ttnn::Tensor mask = metalium_dram_tile_operand(site.mask, ttnn::Shape({1, 1, T, n}));
+        ttnn::Tensor ids = ttnn::reshape(*realize_ggml_view(site.ids), ttnn::Shape({1, 1, T, n}));
+        if (ids.layout() != Layout::ROW_MAJOR) {
+            ids = ttnn::to_layout(ids, Layout::ROW_MAJOR);
+        }
+        if (ids.is_sharded() || ids.buffer() == nullptr || !ids.buffer()->is_dram()) {
+            ids = ttnn::to_memory_config(ids, ttnn::DRAM_MEMORY_CONFIG);
+        }
+        if (const char * refusal = ttggml::rel_bias_rows_operand_refusal(w, r, sinks, ids, mask)) {
+            GGML_ABORT("rel_bias_rows: %s", refusal);
+        }
+        // as the ADD's result: the node's device mapping (rel_bias_mask_run.cpp)
+        const tt::ARCH arch = ctx->device->arch();
+        const DataType mapping = ggml_metalium_precise_mode() ? ggml2tt_type_for_tensor(site.root, arch)
+                                                              : ggml2tt_type(site.root->type, arch);
+        const DataType out_dtype = mapping == DataType::FLOAT32 ? mapping : DataType::BFLOAT16;
+        const ttnn::Tensor out = ttggml::rel_bias_rows(w, r, sinks, ids, mask, out_dtype);
+        ctx->dev_ctx->admission.mark_taken(ggml_metalium_arch_path::rel_bias_rows);
+        auto * meta = (ggml_tensor_extra_metalium *) site.root->extra;
+        ggml_metalium_store_tensor(meta, reshape_tt_tensor_into_ggml(out, site.root));
+        meta->head_mask_prescaled = false;
+        metalium_log_once(fmt::format(
+            "rel_bias_rows: one program, {} heads, {} features, {} distances, w {} r {} sinks {} mask {}, out {}",
+            H, K, Pw, w.dtype(), r.dtype(), sinks.dtype(), mask.dtype(), out_dtype));
+        return true;
+    }
+};
 
 // A MUL_MAT whose src0 is the contiguous transpose of an activation x ([K, N, B] = cont(transpose(x [N, K, B])), the depth
 // mix's states read by its output product): ttnn::matmul reads x as it is (transpose_b false), so the transpose copy is
@@ -3682,29 +3788,6 @@ private:
         return ggml_metalium_match_depth_mix_rows(node, uses, readers_of);
     }
 
-    // t as the program's operand: [1, 1, rows, W] 32 x 32 tiles, DRAM interleaved, FLOAT32 or BFLOAT16
-    static ttnn::Tensor operand(const ggml_tensor * t, uint32_t rows, uint32_t W) {
-        using tt::tt_metal::DataType;
-        using tt::tt_metal::Layout;
-        ttnn::Tensor x = ttnn::reshape(*realize_ggml_view(t), ttnn::Shape({1, 1, rows, W}));
-        if (x.layout() == Layout::TILE && (x.tensor_spec().tile().get_height() != tt::constants::TILE_HEIGHT ||
-                                           x.tensor_spec().tile().get_width() != tt::constants::TILE_WIDTH)) {
-            x = ttnn::to_layout(x, Layout::ROW_MAJOR);
-        }
-        if (x.layout() != Layout::TILE) {
-            x = ttnn::to_layout(x, Layout::TILE);
-        }
-        if (x.is_sharded() || x.buffer() == nullptr || !x.buffer()->is_dram()) {
-            x = ttnn::to_memory_config(x, ttnn::DRAM_MEMORY_CONFIG);
-        }
-        if (x.dtype() == DataType::BFLOAT8_B || x.dtype() == DataType::BFLOAT4_B) {
-            x = ttnn::typecast(x, DataType::BFLOAT16);
-        } else if (x.dtype() != DataType::FLOAT32 && x.dtype() != DataType::BFLOAT16) {
-            x = ttnn::typecast(x, DataType::FLOAT32);
-        }
-        return x;
-    }
-
     static const char * dtype_name(tt::tt_metal::DataType d) {
         return d == tt::tt_metal::DataType::FLOAT32 ? "FLOAT32" : "BFLOAT16";
     }
@@ -3716,10 +3799,10 @@ private:
         std::vector<ttnn::Tensor> states;
         std::string dtypes;
         for (const ggml_tensor * t : site.states) {
-            states.push_back(operand(t, T, W));
+            states.push_back(metalium_dram_tile_operand(t, ttnn::Shape({1, 1, T, W})));
             dtypes += fmt::format("{}{}", dtypes.empty() ? "" : ", ", dtype_name(states.back().dtype()));
         }
-        const ttnn::Tensor q = operand(site.q, nq, W);
+        const ttnn::Tensor q = metalium_dram_tile_operand(site.q, ttnn::Shape({1, 1, nq, W}));
         if (const char * refusal = ttggml::depth_mix_rows_operand_refusal(states, q)) {
             GGML_ABORT("depth_mix_rows: %s", refusal);
         }
@@ -10228,6 +10311,7 @@ MetaliumLoweringSet::MetaliumLoweringSet(const ggml_metalium_admission * admissi
     lowerings_.push_back(std::make_unique<MoeSituLowering>());
     // ahead of the elementwise and view fusions that would claim the bias's SUB, CONTs or the mask's ADD
     lowerings_.push_back(std::make_unique<RelBiasMaskLowering>());
+    lowerings_.push_back(std::make_unique<RelBiasRowsLowering>());
     // ahead of the elementwise and row-reduce fusions that would claim the clip's nodes
     lowerings_.push_back(std::make_unique<HeadClipLowering>());
     // ahead of the norm fusions that would claim a per-head RMS_NORM
