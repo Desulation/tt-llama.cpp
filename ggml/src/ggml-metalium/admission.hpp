@@ -180,6 +180,7 @@ enum class ggml_metalium_arch_path : uint8_t {
     norm_row0_w2816s,             // one-token RMS norm of one row of 2816 times a constant as one program reading row 0 of x's tiles
     depth_mix_rows,               // prompt-chunk depth mix as one program over 32-token row blocks, the CONCAT chain and the op chain inert
     rel_bias_rows,                // prompt-chunk relative-position attention mask as one program from w, r, the sinks, the ids and the mask
+    short_conv_rows,              // prompt-chunk short convolution as one program: saved tokens, taps, residual, scale and the new saved tokens
     COUNT,
 };
 
@@ -284,6 +285,7 @@ constexpr std::array<const char *, static_cast<size_t>(ggml_metalium_arch_path::
     "norm_row0_w2816s",
     "depth_mix_rows",
     "rel_bias_rows",
+    "short_conv_rows",
 };
 
 constexpr const char * ggml_metalium_arch_path_name(ggml_metalium_arch_path path)
