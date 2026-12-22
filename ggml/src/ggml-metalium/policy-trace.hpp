@@ -1347,6 +1347,12 @@ private:
     ggml_metalium_dram_asked read_at;    // asked when it was read
 };
 
+// GGML_METALIUM_ORDERED_WRITES: a tensor write goes through the same in-order queue as the programs, so it lands after the
+// graphs queued before it. Not so with several chips or queues, or with slow dispatch, which has no queue.
+constexpr bool ggml_metalium_writes_ordered(bool requested, size_t chips, size_t queues, bool fast_dispatch) {
+    return requested && chips == 1 && queues == 1 && fast_dispatch;
+}
+
 // The bytes one bank holds of an interleaved buffer of `pages` pages of `page_bytes` (tt-metal's
 // calculate_bank_size_spread: the pages dealt round the banks, each page aligned), as the guard needs its block.
 constexpr uint64_t ggml_metalium_interleaved_bank_need(uint64_t pages, uint64_t page_bytes, uint64_t banks, uint64_t alignment) {

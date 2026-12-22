@@ -15589,6 +15589,14 @@ static void ggml_backend_metalium_device_get_props(ggml_backend_dev_t dev, ggml_
     size_t free = 0;
     size_t total = 0;
     ggml_backend_metalium_get_memory(dev, &free, &total);
+    const bool ordered_writes = ggml_metalium_writes_ordered(ggml_metalium_env_flag("GGML_METALIUM_ORDERED_WRITES"),
+        ctx->device->shape().mesh_size(), ctx->device->num_hw_cqs(), getenv("TT_METAL_SLOW_DISPATCH_MODE") == nullptr);
+    if(ordered_writes) {
+        static std::once_flag logged;
+        std::call_once(logged, [] {
+            GGML_LOG_INFO("Metalium: tensor writes are ordered with the queue, the scheduler does not wait before them\n");
+        });
+    }
     *props = ggml_backend_dev_props {
         .name = ctx->name.c_str(),
         .description = ctx->description.c_str(),
@@ -15604,6 +15612,7 @@ static void ggml_backend_metalium_device_get_props(ggml_backend_dev_t dev, ggml_
             // the loader only reads the mapping and set_tensor copies it into device memory (buffer_from_host_ptr is false, no host
             // pointer is aliased); true like the discrete cuda, vulkan and metal devices
             .mmap_support = true,
+            .ordered_writes = ordered_writes,
         },
     };
 }
