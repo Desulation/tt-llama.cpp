@@ -428,8 +428,7 @@ bool metalium_attention_windows_fit(ttnn::MeshDevice * mesh, uint64_t kb, uint64
 // The trace bound as the retention reads it: the override, else one 32nd of one device's DRAM.
 size_t metalium_trace_bytes_bound(ttnn::IDevice & device) {
     if(g_metalium_trace_max_bytes != 0) return g_metalium_trace_max_bytes;
-    const tt::tt_metal::Statistics stats = device.allocator()->get_statistics(tt::tt_metal::BufferType::DRAM);
-    return (size_t)stats.total_allocatable_size_bytes * device.num_dram_channels() / 32;
+    return metalium_dram_bytes(device) / 32;
 }
 
 // The largest graph footprint planned per device: every split the scheduler hands graph_optimize extends the release walk of the
@@ -512,19 +511,16 @@ void metalium_dram_high_water_begin(ggml_backend_metalium_context & ctx) {
         metalium_log(GGML_LOG_LEVEL_INFO, "Metalium DRAM: {:.1f} MiB a chip held when a graph began (weights, caches, retained traces)", now / 1048576.0);
         hw.reported = now;
     }
-    hw.graph_start = now;
-    hw.in_graph = 0;
+    hw.begin(now);
 }
 
 // the graph's record so far
 metalium_dram_high_water metalium_dram_high_water_sample(ggml_backend_metalium_context & ctx) {
-    const uint64_t now = metalium_dram_allocated_now(*ctx.device);
+    ggml_metalium_dram_asked asked = metalium_allocation_guard_dram_asked();
+    asked.bytes *= ctx.device->num_dram_channels();   // per bank there, a chip's here
     std::lock_guard<std::mutex> lock(g_metalium_dram_high_water_mutex);
     metalium_dram_high_water & hw = g_metalium_dram_high_water[ctx.device];
-    if (now > hw.graph_start) {
-        hw.in_graph = std::max(hw.in_graph, now - hw.graph_start);
-        hw.peak = std::max(hw.peak, hw.in_graph);
-    }
+    hw.sample(asked, [&ctx] { return metalium_dram_allocated_now(*ctx.device); });
     return hw;
 }
 

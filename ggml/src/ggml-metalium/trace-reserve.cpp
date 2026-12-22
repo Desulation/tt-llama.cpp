@@ -338,8 +338,13 @@ struct metalium_allocation_guard_thread {
     const tt::tt_metal::Allocator * bound_allocator = nullptr;   ///< null: no bound
     uint64_t bound = 0;
     uint64_t bound_epoch = 0;   ///< the epoch after this thread's last judged request
+    uint64_t window = 0;        ///< the number of the hook's install, 0 without one
 };
 thread_local metalium_allocation_guard_thread t_metalium_allocation_guard;
+
+// DRAM and TRACE bytes per bank the hooks saw asked for, and how often a hook was installed.
+std::atomic<uint64_t> g_metalium_dram_asked{0};
+std::atomic<uint64_t> g_metalium_hook_installs{0};
 
 // DRAM and TRACE requests judged on every thread.
 std::atomic<uint64_t> g_metalium_allocation_guard_epoch{0};
@@ -392,6 +397,9 @@ void metalium_allocation_guard_check(const Buffer * buffer) {
 class metalium_backend_graph_hook final : public tt::tt_metal::IGraphHooks {
 public:
     bool hook_allocate(const Buffer * buffer) override {
+        if (buffer->buffer_type() == BufferType::DRAM || buffer->buffer_type() == BufferType::TRACE) {
+            g_metalium_dram_asked.fetch_add(ggml_metalium_alloc_guard_need(buffer->aligned_size_per_bank(), buffer->alignment()), std::memory_order_relaxed);
+        }
         if (t_metalium_allocation_guard.slot != nullptr) {
             t_metalium_allocation_guard.slot->hook_allocate(buffer);
         }
@@ -424,6 +432,7 @@ metalium_allocation_guard_scope::metalium_allocation_guard_scope(const void * ex
     }
     static const std::shared_ptr<metalium_backend_graph_hook> hook = std::make_shared<metalium_backend_graph_hook>();
     installed_ = guard.hooked = tt::tt_metal::GraphTracker::instance().add_hook(hook);
+    guard.window = installed_ ? ++g_metalium_hook_installs : 0;
     guard.bound_allocator = nullptr;
     if (!installed_ && g_metalium_allocation_guard_on && !guard.unarmed) {
         guard.unarmed = true;
@@ -439,6 +448,7 @@ metalium_allocation_guard_scope::~metalium_allocation_guard_scope() {
     if (installed_) {
         tt::tt_metal::GraphTracker::instance().clear_hook();   // also empties its set of hooked buffers, to which this hook adds none
         guard.hooked = false;
+        guard.window = 0;
     }
     if (--guard.depth == 0) {
         guard.exclude = nullptr;
@@ -447,6 +457,10 @@ metalium_allocation_guard_scope::~metalium_allocation_guard_scope() {
 
 bool metalium_allocation_guard_scope::hooked() const {
     return t_metalium_allocation_guard.hooked;
+}
+
+ggml_metalium_dram_asked metalium_allocation_guard_dram_asked() {
+    return {t_metalium_allocation_guard.window, g_metalium_dram_asked.load(std::memory_order_relaxed)};
 }
 
 void metalium_allocation_guard_refuse(size_t count, uint64_t max_per_bank) {

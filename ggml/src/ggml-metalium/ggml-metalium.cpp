@@ -1674,13 +1674,12 @@ ggml_metalium_router_policy metalium_router_policy(ttnn::IDevice & device)
 {
     const auto grid = device.compute_with_storage_grid_size();
     const ggml_metalium_admission & admission = metalium_device_admission(&device);
-    const tt::tt_metal::Statistics dram = device.allocator()->get_statistics(tt::tt_metal::BufferType::DRAM);
     return {
         .arch_refusal = ggml_metalium_router_arch_refusal(g_router_switch, admission),
         .topk_ids = g_topk_ids_mode,
         .moe_groups = g_moe_groups_switch,
         .geometry = {(int64_t) grid.x, (int64_t) grid.y, (int64_t) device.l1_size_per_core(),
-                     (int64_t) dram.total_allocatable_size_bytes * (int64_t) device.num_dram_channels(),
+                     (int64_t) metalium_dram_bytes(device),
                      device.arch() == tt::ARCH::BLACKHOLE && g_topk_large_rows_switch == ggml_metalium_arch_switch::on},
         .admission = &admission,
     };
@@ -5899,8 +5898,7 @@ static void ggml_backend_metalium_pad(ggml_backend_metalium_context * ctx, struc
 // DRAM, then the soft_max_fp32 path under its switch; otherwise ttnn::softmax.
 bool metalium_soft_max_fp32(const ggml_tensor * node, ttnn::IDevice & device)
 {
-    const tt::tt_metal::Statistics dram = device.allocator()->get_statistics(tt::tt_metal::BufferType::DRAM);
-    if(!ggml_metalium_soft_max_fp32_fits(node, (uint64_t) dram.total_allocatable_size_bytes * device.num_dram_channels())) {
+    if(!ggml_metalium_soft_max_fp32_fits(node, metalium_dram_bytes(device))) {
         return false;
     }
     // distribution rows take it unless the switch is 0
@@ -6847,8 +6845,7 @@ static void ggml_backend_metalium_add_id(ggml_backend_metalium_context * ctx, st
     ctx->dev_ctx->admission.mark_taken(ggml_metalium_arch_path::add_id);
     if(g_debug_flags.print_rejected_ops) {
         // a node kept over its DRAM share for the fold (add-id-fold.hpp) whose bias did not fold after all
-        const tt::tt_metal::Statistics dram = ctx->device->allocator()->get_statistics(tt::tt_metal::BufferType::DRAM);
-        const uint64_t dram_bytes = (uint64_t) dram.total_allocatable_size_bytes * ctx->device->num_dram_channels();
+        const uint64_t dram_bytes = metalium_dram_bytes(*ctx->device);
         if(!ggml_metalium_admits_add_id(dst, sizeof(float), (uint64_t) ((double) dram_bytes * g_add_id_max_dram_fraction))) {
             metalium_log_once(fmt::format("ADD_ID [{}, {}, {}] over its DRAM share runs per-op: its bias did not fold "
                 "into the expert-groups matmul", dst->ne[0], dst->ne[1], dst->ne[2]));
@@ -15026,8 +15023,7 @@ static bool ggml_backend_metalium_device_supports_op_internal(ggml_backend_dev_t
             // The lowering's tiled working set against its share of one device's DRAM (compute-policy.hpp), the DRAM read from the
             // device; the FLOAT32 element bound covers the operands the F32 contract widens. The add_id path is asked last, so it is
             // marked only for a node that runs.
-            const tt::tt_metal::Statistics dram = ctx->device->allocator()->get_statistics(tt::tt_metal::BufferType::DRAM);
-            const uint64_t dram_bytes = (uint64_t) dram.total_allocatable_size_bytes * ctx->device->num_dram_channels();
+            const uint64_t dram_bytes = metalium_dram_bytes(*ctx->device);
             const uint64_t budget = (uint64_t) ((double) dram_bytes * g_add_id_max_dram_fraction);
             // over the share, a node whose bias folds into the expert-groups matmul stays (add-id-fold.hpp)
             if(!ggml_metalium_admits_add_id(op, sizeof(float), budget)) {
@@ -16016,8 +16012,7 @@ GGML_BACKEND_API ggml_backend_reg_t ggml_backend_metalium_reg()
         }
         {
             metalium_program_cache_state cache;
-            const uint64_t dram = (uint64_t)device->allocator()->get_statistics(tt::tt_metal::BufferType::DRAM).total_allocatable_size_bytes *
-                device->num_dram_channels();
+            const uint64_t dram = metalium_dram_bytes(*device);
             cache.bound.max_bytes = g_metalium_program_cache_max_bytes.value_or(dram / GGML_METALIUM_PROGRAM_CACHE_DRAM_SHARE);
             cache.dynamic_trace_region = trace_region_size == 0;
             std::lock_guard<std::mutex> lifetime(g_metalium_device_lifetime_mutex);

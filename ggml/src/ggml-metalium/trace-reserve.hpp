@@ -169,6 +169,10 @@ private:
     bool installed_ = false;
 };
 
+// The DRAM and TRACE bytes a bank has been asked for since the process began, as the hooks saw them, and this thread's hook window (0: no hook).
+// Only a difference within one window means anything, and it misses what another thread allocates outside every scope.
+ggml_metalium_dram_asked metalium_allocation_guard_dram_asked();
+
 // Test hook: the next `count` DRAM requests of at most `max_per_bank` B per bank judged on this thread are refused
 // whatever the free list holds.
 void metalium_allocation_guard_refuse(size_t count, uint64_t max_per_bank);

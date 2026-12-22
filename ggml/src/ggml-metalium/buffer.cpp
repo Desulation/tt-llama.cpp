@@ -2777,9 +2777,9 @@ static struct ggml_backend_buffer_i ggml_backend_metalium_buffer_interface = {
 
 
 
-size_t metalium_dram_bytes(ttnn::MeshDevice & device) {
-    const tt::tt_metal::Statistics stats = device.allocator()->get_statistics(tt::tt_metal::BufferType::DRAM);
-    return (size_t) stats.total_allocatable_size_bytes * device.num_dram_channels();
+// One device's allocatable DRAM. get_statistics gives the same figure but walks every block.
+size_t metalium_dram_bytes(ttnn::IDevice & device) {
+    return (size_t) device.allocator()->get_bank_size(tt::tt_metal::BufferType::DRAM) * device.num_dram_channels();
 }
 
 // What buffers may hold on one device: its DRAM less the runtime reserve. Every weight is uploaded whole to each device of a

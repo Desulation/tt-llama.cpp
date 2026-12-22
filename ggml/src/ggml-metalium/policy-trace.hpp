@@ -1313,6 +1313,40 @@ constexpr uint64_t ggml_metalium_alloc_guard_need(uint64_t size_per_bank, uint64
     return (std::max(size_per_bank, unit) + unit - 1) / unit * unit;
 }
 
+// The DRAM asked of the allocator so far, granted or not, as one hook window counts it; window 0: nobody counts.
+struct ggml_metalium_dram_asked {
+    uint64_t window = 0;
+    uint64_t bytes = 0;
+};
+
+// The highest DRAM level of a graph over its start. A level is a walk over the allocator's blocks, so it is read only when
+// the requests since the last read could have lifted it over the record; a free only lowers it.
+struct ggml_metalium_dram_high_water {
+    uint64_t graph_start = 0;   // allocated when the graph in flight began
+    uint64_t in_graph = 0;      // the largest excess over graph_start seen in the graph in flight
+    uint64_t peak = 0;          // the largest in_graph of any graph so far
+
+    void begin(uint64_t now) {
+        graph_start = now;
+        in_graph = 0;
+        read_at = {};
+    }
+
+    template<typename Read> void sample(const ggml_metalium_dram_asked & asked, Read && read) {
+        if (asked.window != 0 && asked.window == read_at.window && level + (asked.bytes - read_at.bytes) <= graph_start + in_graph) return;
+        level = read();
+        read_at = asked;
+        if (level > graph_start) {
+            in_graph = std::max(in_graph, level - graph_start);
+            peak = std::max(peak, in_graph);
+        }
+    }
+
+private:
+    uint64_t level = 0;                  // the last read
+    ggml_metalium_dram_asked read_at;    // asked when it was read
+};
+
 // The bytes one bank holds of an interleaved buffer of `pages` pages of `page_bytes` (tt-metal's
 // calculate_bank_size_spread: the pages dealt round the banks, each page aligned), as the guard needs its block.
 constexpr uint64_t ggml_metalium_interleaved_bank_need(uint64_t pages, uint64_t page_bytes, uint64_t banks, uint64_t alignment) {
