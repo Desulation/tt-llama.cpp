@@ -11707,6 +11707,37 @@ struct metalium_trace_dispatch {
         }
     }
 
+    // GGML_METALIUM_TEST_L1_TENANT_AT=N (test hook): at the process's N-th check of a freed trace, one L1 page a bank with a
+    // pattern, where the top of the freed results was. The next pass reads it back: a replay over it shows.
+    static constexpr uint32_t test_tenant_words = 1024;   // a page
+    static std::optional<ttnn::Tensor> & test_l1_tenant() {
+        static std::optional<ttnn::Tensor> tenant;
+        return tenant;
+    }
+
+    void place_test_l1_tenant() const {
+        static const int64_t at = ggml_metalium_env_int("GGML_METALIUM_TEST_L1_TENANT_AT", 0, 0, INT64_MAX);
+        static int64_t checks = 0;
+        if(at == 0 || ++checks != at) return;
+        std::vector<uint32_t> words(mesh->allocator()->get_num_banks(tt::tt_metal::BufferType::L1) * test_tenant_words);
+        for(size_t i = 0; i < words.size(); i++) words[i] = 0xA5000000u | (uint32_t)i;
+        const tt::tt_metal::TensorSpec spec(ttnn::Shape({1, 1, (uint32_t)(words.size() / test_tenant_words), test_tenant_words}),
+            tt::tt_metal::TensorLayout(tt::tt_metal::DataType::UINT32, tt::tt_metal::PageConfig(tt::tt_metal::Layout::ROW_MAJOR), ttnn::L1_MEMORY_CONFIG));
+        test_l1_tenant() = ttnn::Tensor::from_vector(std::move(words), spec, mesh);
+        fmt::println(stderr, "[trace l1 test  ] tenant placed at {:#x} before key={:016x}", test_l1_tenant()->buffer()->address(), graph_key);
+    }
+
+    void check_test_l1_tenant() const {
+        if(!test_l1_tenant().has_value()) return;
+        tt::tt_metal::distributed::Finish(mesh->mesh_command_queue());
+        const std::vector<uint32_t> words = metalium_device_shard(*test_l1_tenant(), {0, 0}).to_vector<uint32_t>();
+        size_t wrong = 0;
+        for(size_t i = 0; i < words.size(); i++) wrong += words[i] != (0xA5000000u | (uint32_t)i);
+        fmt::println(stderr, "{}", wrong == 0 ? std::string("[trace l1 test  ] tenant intact")
+            : fmt::format("[trace l1 test  ] tenant overwritten: {} of {} words", wrong, words.size()));
+        test_l1_tenant().reset();
+    }
+
     // Start recording this pass: begin(), and a capture fault's retry.
     void arm_capture() {
         if(g_debug_flags.trace_verify) verify_print_stores("capture");
@@ -12424,6 +12455,7 @@ struct metalium_trace_dispatch {
             return false;
         }
         metalium_host_step("exclusion");
+        check_test_l1_tenant();
         active = true;
         graph = cgraph;
         decode_lowerings = metalium_kv_decode_lowerings(cgraph, kv_plan);
@@ -12465,7 +12497,10 @@ struct metalium_trace_dispatch {
             const bool same_lowerings = state->decode_lowerings == decode_lowerings;
             static const bool l1_guard = ggml_metalium_env_flag("GGML_METALIUM_TRACE_L1_GUARD", true);
             const bool l1_freed = state->l1_freed;
-            if(l1_freed) release_l1_pinning_traces();   // another trace that may be kept gives its L1 up first
+            if(l1_freed) {
+                release_l1_pinning_traces();   // another trace that may be kept gives its L1 up first
+                place_test_l1_tenant();
+            }
             const std::optional<uint64_t> l1_now = l1_guard || l1_freed ? std::optional<uint64_t>(mesh->lowest_occupied_compute_l1_address()) : std::nullopt;
             const bool l1_current = ggml_metalium_trace_l1_replays(l1_freed, l1_guard, state->l1_lowest_at_capture, l1_now);
             metalium_host_step("l1_guard");
