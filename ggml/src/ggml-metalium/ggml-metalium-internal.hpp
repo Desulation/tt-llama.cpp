@@ -430,6 +430,7 @@ struct ggml_backend_metalium_device_context {
     std::string description;
     ggml_metalium_admission admission;              // path verdicts of this device
     bool kernel_config_ring = false;                // opened with the wider kernel config ring (kernel_config_ring)
+    bool ordered_writes = false;                    // GGML_METALIUM_ORDERED_WRITES, where the writes are (policy-trace.hpp)
     std::optional<MetaliumLoweringSet> lowerings;   // unset under GGML_METALIUM_DISABLE_GRAPH_COMPILER
 };
 
