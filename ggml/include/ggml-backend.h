@@ -161,6 +161,9 @@ extern "C" {
         bool events;
         // mmap is supported for loading
         bool mmap_support;
+        // a tensor write issued after an async graph compute takes effect after that graph,
+        // and its source can change when the call returns
+        bool ordered_writes;
     };
 
     // all the device properties
