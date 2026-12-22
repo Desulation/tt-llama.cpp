@@ -874,6 +874,9 @@ ttnn::Tensor ggml_metalium_moe_compute(ggml_backend_metalium_context * ctx, cons
                 std::nullopt, std::nullopt, rows, std::nullopt, activation, /*compute_only=*/false, std::nullopt, std::nullopt,
                 expert_config.math_fidelity, expert_config.fp32_dest_acc_en
 #ifdef GGML_METALIUM_HAVE_MOE_COMPUTE_SITU
+#ifdef GGML_METALIUM_HAVE_MOE_COMPUTE_GGUF_DTYPES
+                , /*w2_gguf_dtype=*/std::nullopt, /*w0_w1_gguf_dtype=*/std::nullopt
+#endif
                 , situ_beta, situ_linear_beta
 #endif
                 );

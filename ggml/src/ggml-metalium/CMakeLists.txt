@@ -654,6 +654,18 @@ if(_ggml_metalium_feature_moe_compute_local_output AND EXISTS "${_tt_metal_moe_c
 endif()
 message(STATUS "moe_compute SITU activation: ${_ggml_metalium_feature_moe_compute_situ}")
 
+# moe_compute's GGUF expert weight formats (w2_gguf_dtype / w0_w1_gguf_dtype): two arguments ahead of the SITU betas.
+# The op is still called over BFLOAT4_B tiles; the call only has to keep its trailing arguments in place.
+set(_ggml_metalium_feature_moe_compute_gguf_dtypes false)
+if(_ggml_metalium_feature_moe_compute_local_output)
+    file(STRINGS "${_tt_metal_moe_compute_types}" _tt_metal_moe_compute_gguf_dtypes REGEX "w0_w1_gguf_dtype")
+    if(_tt_metal_moe_compute_gguf_dtypes)
+        target_compile_definitions(ggml-metalium PRIVATE GGML_METALIUM_HAVE_MOE_COMPUTE_GGUF_DTYPES=1)
+        set(_ggml_metalium_feature_moe_compute_gguf_dtypes true)
+    endif()
+endif()
+message(STATUS "moe_compute GGUF expert weight formats: ${_ggml_metalium_feature_moe_compute_gguf_dtypes}")
+
 # ttnn's multi-core DRAM-sharded pipeline reading B in transposed tiles (the DRAM-sharded store's form): its compute kernel
 # takes IN1_TRANSPOSE_TILE. Without it the decode_matmul_pipeline path keeps the single-reader program.
 set(_tt_metal_dram_sharded_pipeline_compute
