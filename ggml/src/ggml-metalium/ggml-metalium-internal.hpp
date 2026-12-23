@@ -249,6 +249,8 @@ struct ggml_tensor_extra_metalium {
     std::shared_ptr<ttnn::Tensor> gdn_heads;
     // A GDN conv kernel leaf's q / k taps copy for the fused layer's fast feed (metalium_gdn_conv_taps).
     std::shared_ptr<ttnn::Tensor> gdn_conv_taps;
+    // A short convolution's weight in the attn_inputs program's order (attn_inputs_run.cpp).
+    std::shared_ptr<ttnn::Tensor> attn_conv_taps;
     // An alpha weight leaf's store merged with its layer's b weight (gdn_ab_merge): [1, 1, 2 P, K], b from row P.
     std::shared_ptr<ttnn::Tensor> gdn_ab_merged;
     // That merged store as K-groups [1, S, 2 P, K / S] (gdn_ab_split_k).
