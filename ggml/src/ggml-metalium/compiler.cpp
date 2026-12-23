@@ -22,6 +22,8 @@
 #include "heads_gate.hpp"
 #include "attn-step.hpp"
 #include "attn_step.hpp"
+#include "attn-inputs.hpp"
+#include "attn_inputs.hpp"
 #include "mm_probe.hpp"
 #include "ctrl_tail.hpp"
 #include "depth_mix.hpp"
@@ -90,6 +92,8 @@ struct FusionFacts {
     // At bind: the MUL_MAT_IDs the cached plan made hand their rows in pair order. The device check reads DRAM state that
     // moves between passes, so a bind takes the plan's rows instead of asking it again.
     const std::unordered_set<const ggml_tensor *> * planned_slot_rows = nullptr;
+    // Each node's place in this split, for a pattern whose root does the work of nodes no edge leads to from it.
+    const std::unordered_map<const ggml_tensor *, int> * order = nullptr;
 
     const char * moe_compute_device_refusal(const ggml_metalium_moe_ffn & site) const {
         return moe_compute_device != nullptr && *moe_compute_device ? (*moe_compute_device)(site)
@@ -2717,9 +2721,8 @@ public:
     bool bindFusion(ggml_tensor * node, const FusionFacts & facts, MetaliumFusionSites & sites) const override;
     bool lowerFusion(ggml_backend_metalium_context * ctx, ggml_tensor * node,
                      MetaliumFusionSites & sites) const override;
+    std::optional<Site> match(ggml_tensor * node, const FusionFacts & facts) const;   // also AttnInputsLowering's
 private:
-    std::optional<Site> match(ggml_tensor * node, const FusionFacts & facts) const;
-
     MetaliumSsmScanFusedFacts facts_;
 };
 
@@ -4119,6 +4122,135 @@ private:
         return ggml_metalium_match_attn_step(node, [&](const ggml_tensor * t) { return facts.readers(t); },
                                              [&](const ggml_tensor * t) { return facts.readers_of(t); });
     }
+};
+
+// GGML_METALIUM_ATTN_INPUTS, tri-state: unset takes the device's verdict of the attn_inputs path, 1 makes Inkling 2's Q, R and cache rows of one
+// written token from the raw products as one fusion, 0 as separate ones. Off in the precise mode, which holds them in FLOAT32.
+static const ggml_metalium_arch_switch g_attn_inputs_switch = ggml_metalium_env_switch("GGML_METALIUM_ATTN_INPUTS");
+
+// One written token's attention inputs (attn-inputs.hpp) with both convolutions, their saved tokens and both cache writes, run at R's last node
+// (attn_inputs_run.cpp). Ahead of HeadClipLowering, HeadRmsKvLowering and SsmConvStepLowering, which take the same nodes one by one.
+class AttnInputsLowering final : public FusionLoweringBase {
+public:
+    explicit AttnInputsLowering(MetaliumSsmScanFusedFacts facts) : convs_(std::move(facts)) {}
+    std::string_view name() const override { return "attn_inputs"; }
+    std::optional<FusionCandidate> matchFusion(ggml_tensor * node, const FusionFacts & facts,
+                                               MetaliumFusionSites & sites) const override {
+        GGML_UNUSED(sites);
+        const std::optional<Match> m = match(node, facts);
+        if (!m) {
+            return std::nullopt;
+        }
+        const ggml_metalium_attn_inputs_site & site = m->site;
+        FusionCandidate candidate;
+        const auto add = [](std::vector<ggml_tensor *> & to, const std::vector<ggml_tensor *> & from) { to.insert(to.end(), from.begin(), from.end()); };
+        for (const std::vector<ggml_tensor *> * kill : { &site.k.kill, &site.v.kill, &site.clip_q.kill, &site.clip_r.kill, &m->conv_k.kill_requests,
+                                                         &m->conv_v.kill_requests }) {
+            add(candidate.kill_requests, *kill);
+        }
+        add(candidate.kill_requests, { site.k.conv, site.v.conv });
+        if (site.tau != nullptr) {
+            add(candidate.kill_requests, { site.clip_q.root, site.clip_r.root });
+        }
+        for (const std::vector<ggml_tensor *> * internal : { &site.k.internal, &site.v.internal, &site.clip_q.internal, &site.clip_r.internal,
+                                                             &m->conv_k.internal_kill_requests, &m->conv_v.internal_kill_requests }) {
+            add(candidate.internal_kill_requests, *internal);
+        }
+        candidate.sink_kill_requests = { site.k.set_rows, site.v.set_rows };
+        add(candidate.sink_kill_requests, m->conv_k.sink_kill_requests);
+        add(candidate.sink_kill_requests, m->conv_v.sink_kill_requests);
+        candidate.root_writes = { site.q };
+        for (const SsmConvStepLowering::Site * conv : { &m->conv_k, &m->conv_v }) {
+            add(candidate.root_reads, conv->root_reads);
+            if (!conv->shared_kill_chain.empty()) {
+                candidate.shared_kill_chains.push_back(conv->shared_kill_chain);
+            }
+        }
+        for (ggml_tensor * t : { site.clip_q.cur, site.clip_q.cur->src[0], site.clip_r.cur, site.clip_r.cur->src[0], site.clip_q.scale, site.clip_r.scale,
+                                 site.tau, site.k.set_rows->src[1], site.v.set_rows->src[1] }) {
+            if (t != nullptr) {
+                candidate.root_reads.push_back(t);
+            }
+        }
+        return candidate;
+    }
+    bool bindFusion(ggml_tensor * node, const FusionFacts & facts, MetaliumFusionSites & sites) const override {
+        std::optional<Match> m = match(node, facts);
+        if (!m) {
+            return false;
+        }
+        ggml_metalium_attn_inputs_bound bound;
+        bound.conv_k = m->conv_k.op;
+        bound.conv_v = m->conv_v.op;
+        bound.cpy_k = m->conv_k.sink_kill_requests.back();
+        bound.cpy_v = m->conv_v.sink_kill_requests.back();
+        bound.done = std::make_shared<uint32_t>(0);
+        bound.site = std::move(m->site);
+        sites.bind<ggml_metalium_attn_inputs_bound>(node, std::move(bound));
+        return true;
+    }
+    bool lowerFusion(ggml_backend_metalium_context * ctx, ggml_tensor * node, MetaliumFusionSites & sites) const override {
+        const ggml_metalium_attn_inputs_bound * bound = sites.find<ggml_metalium_attn_inputs_bound>(node);
+        if (bound == nullptr) {
+            return false;
+        }
+        GGML_METALIUM_OP_SANITY_CHECK(bound->site.root);
+        ggml_metalium_attn_inputs_run(ctx, *bound);
+        return true;
+    }
+
+private:
+    struct Match {
+        ggml_metalium_attn_inputs_site site;
+        SsmConvStepLowering::Site conv_k, conv_v;
+    };
+
+    std::optional<Match> match(ggml_tensor * node, const FusionFacts & facts) const {
+        if (node->op != GGML_OP_MUL || ggml_metalium_precise_mode() || facts.admission == nullptr || facts.order == nullptr ||
+            !ggml_metalium_attn_inputs_admits(g_attn_inputs_switch, *facts.admission, nullptr)) {
+            return std::nullopt;
+        }
+        const auto readers_of = [&](const ggml_tensor * t) { return facts.readers_of(t); };
+        const auto order = [&](const ggml_tensor * t) {
+            const auto it = facts.order->find(t);
+            return it != facts.order->end() ? it->second : -1;
+        };
+        std::optional<ggml_metalium_attn_inputs_site> site =
+            ggml_metalium_match_attn_inputs(node, [&](const ggml_tensor * t) { return facts.readers(t); }, readers_of, order);
+        if (!site) {
+            return std::nullopt;
+        }
+        std::optional<SsmConvStepLowering::Site> k = convs_.match(site->k.conv, facts), v = convs_.match(site->v.conv, facts);
+        if (!k || !v) {
+            return std::nullopt;
+        }
+        const uint32_t dyn_heads = site->tau != nullptr ? 8 : 0;
+        const auto fits = [&](const ggml_metalium_ssm_conv_step_operands & op, uint32_t segment) {
+            return op.residual && !op.silu && op.bias == nullptr && op.taps == 4 && op.channels == 1024 && op.segment == segment && op.store_row == 0 &&
+                op.dyn_heads == dyn_heads && (op.dyn != nullptr) == (dyn_heads != 0);
+        };
+        if (!fits(k->op, 0) || !fits(v->op, 3072) || k->op.store != v->op.store || k->op.scale != v->op.scale ||
+            k->sink_kill_requests.empty() || v->sink_kill_requests.empty()) {
+            return std::nullopt;
+        }
+        ggml_tensor * cpy_k = k->sink_kill_requests.back(), * cpy_v = v->sink_kill_requests.back();
+        // everything of the convolutions stands before the root, and nothing between reads the saved tokens
+        for (const SsmConvStepLowering::Site * conv : { &*k, &*v }) {
+            for (const std::vector<ggml_tensor *> * nodes : { &conv->kill_requests, &conv->internal_kill_requests, &conv->sink_kill_requests, &conv->root_reads }) {
+                if (!std::all_of(nodes->begin(), nodes->end(), [&](const ggml_tensor * t) { return ggml_metalium_attn_inputs_before(t, node, order); })) {
+                    return std::nullopt;
+                }
+            }
+        }
+        if (!ggml_metalium_attn_inputs_write_waits(k->op.store, cpy_k, cpy_v, node, readers_of, order) ||
+            !ggml_metalium_attn_inputs_write_waits(k->op.store, cpy_v, cpy_k, node, readers_of, order)) {
+            return std::nullopt;
+        }
+        site->clip_k.placed = HeadClipLowering::kv_writes_only(site->clip_k.root, facts);
+        return Match{ std::move(*site), std::move(*k), std::move(*v) };
+    }
+
+    SsmConvStepLowering convs_;
 };
 
 // Debugging (GGML_METALIUM_MM_PROBE=<variant>): a MUL_MAT named mm_probe* of [K, 32] by [K, 32] runs the mm_probe program
@@ -8719,7 +8851,7 @@ MetaliumGraphCompiler::FusionPlan MetaliumGraphCompiler::buildPlan(const ggml_cg
     const std::unordered_map<const ggml_tensor *, int> uses = metalium_graph_uses(cgraph);
     const std::unordered_map<const ggml_tensor *, std::vector<ggml_tensor *>> readers = metalium_graph_readers(cgraph);
     const ggml_metalium_admission * admission = lowerings_.admission();
-    FusionFacts facts{ &uses, admission, &readers, &lowerings_.moeComputeDevice() };
+    FusionFacts facts{ &uses, admission, &readers, &lowerings_.moeComputeDevice(), nullptr, &index_of };
 
     // each claimed node with the fusion that claimed it (nullptr: a shared kill chain, claimed after the fusions)
     std::unordered_map<const ggml_tensor *, const MetaliumLowering *> claimed;
@@ -8930,7 +9062,11 @@ void MetaliumGraphCompiler::bindPlan(const ggml_cgraph * cgraph, const FusionPla
 
     uses_ = metalium_graph_uses(cgraph);
     readers_ = metalium_graph_readers(cgraph);
-    FusionFacts facts{ &uses_, lowerings_.admission(), &readers_, &lowerings_.moeComputeDevice(), &slot_rows_ };
+    std::unordered_map<const ggml_tensor *, int> index_of;
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        index_of[cgraph->nodes[i]] = i;
+    }
+    FusionFacts facts{ &uses_, lowerings_.admission(), &readers_, &lowerings_.moeComputeDevice(), &slot_rows_, &index_of };
 
     for (int idx : plan.inert_idx) {
         inert_.insert(node(idx));
@@ -10746,6 +10882,8 @@ MetaliumLoweringSet::MetaliumLoweringSet(const ggml_metalium_admission * admissi
     lowerings_.push_back(std::make_unique<AttnStepLowering>());
     lowerings_.push_back(std::make_unique<RelBiasMaskLowering>());
     lowerings_.push_back(std::make_unique<RelBiasRowsLowering>());
+    // one written token's Q, K, V and R together, ahead of the fusions that make each on its own
+    lowerings_.push_back(std::make_unique<AttnInputsLowering>(ssm_scan_fused));
     // ahead of the elementwise and row-reduce fusions that would claim the clip's nodes
     lowerings_.push_back(std::make_unique<HeadClipLowering>());
     lowerings_.push_back(std::make_unique<QkvrRowsLowering>());

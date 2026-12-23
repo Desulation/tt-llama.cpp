@@ -1315,6 +1315,9 @@ struct test_case {
 
     virtual bool run_whole_graph() { return false; }
     virtual std::vector<ggml_tensor *> fusion_test_nodes() { return {}; }
+
+    // the tensors the context of eval() holds, sentinels included
+    virtual size_t max_tensors() const { return 128; }
     virtual bool use_weight_context() { return false; }
     // allocate the leaves that must have a buffer before the support check, as a model's state has
     virtual void alloc_state(ggml_backend_t backend) { GGML_UNUSED(backend); }
@@ -1410,7 +1413,7 @@ struct test_case {
         mode = MODE_TEST;
 
         ggml_init_params params = {
-            /* .mem_size = */ ggml_tensor_overhead()*128 + ggml_graph_overhead(),
+            /* .mem_size = */ ggml_tensor_overhead()*max_tensors() + ggml_graph_overhead(),
             /* .mem_base = */ NULL,
             /* .no_alloc = */ true,
         };
@@ -8848,6 +8851,271 @@ struct test_attn_step : public test_case {
     }
 };
 
+// Inkling 2's attention inputs for one written token (build_layer() in src/models/inkling2.cpp), from the raw products to Q, R, the K and V rows
+// of the caches and the saved tokens of both convolutions, then the attention that reads them and one more convolution on the same store.
+// whole: a whole-context layer, dynamic taps on both convolutions and tau on Q and R.
+// values: 0 head norms on both sides of the thresholds; 1 the same with heads of zeros; 2 no saved tokens; 3 all below the thresholds; 4 all above.
+// form: 0 the model's; 1 the raw products, dynamic taps and tau from integers, which the device holds in FLOAT32; 2 two tokens; 3 K read twice;
+// 4 Q read twice; 5 V's tokens not saved; 6 tau without dynamic taps; 7 two written tokens in a row; 8 R before the rest.
+// Forms 2 to 6 and 8 are not attn_inputs programs.
+struct test_attn_inputs : public test_case {
+    const int64_t capacity;
+    const int64_t pos_k;
+    const int64_t pos_v;
+    const bool whole;
+    const int values;
+    const int form;
+    std::vector<ggml_tensor *> outs;
+    ggml_context_ptr ctx_store;
+    ggml_backend_buffer_ptr buf_store;
+
+    static constexpr int64_t D = 128, H = 24, KVH = 8, C = D*KVH, K_REL = 16, P = 1024, TAPS = 4, WIDTH = 19968;
+    static constexpr float UNTOUCHED = 500.0f;
+
+    test_attn_inputs(int64_t capacity = 1536, int64_t pos_k = 100, int64_t pos_v = 100, bool whole = false, int values = 0, int form = 0)
+        : capacity(capacity), pos_k(pos_k), pos_v(pos_v), whole(whole), values(values), form(form) {}
+
+    std::string vars() override { return VARS_TO_STR6(capacity, pos_k, pos_v, whole, values, form); }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "ATTN_INPUTS";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    size_t max_tensors() const override { return 512; }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return outs; }
+
+    // a stored value's rounding is about 3e-6, today's K and V round twice; tau near 1 rounded to BFLOAT16 adds up to 1.5e-5 to Q and R, and the
+    // op chain of two tokens rounds them more often (1.25e-5)
+    double max_nmse_err() override { return whole || form == 2 ? 2.5e-5 : 1e-5; }
+
+    // the store, which the device rounds to BFLOAT16 (nearest even), and every cache row that is not written have to be equal bit for bit
+    double err(const float * a, const float * b, size_t n) override {
+        if (n == (size_t) WIDTH) {
+            return std::equal(a, a + n, b, [](float x, float want) {
+                uint32_t bits;
+                memcpy(&bits, &want, sizeof(bits));
+                bits = (bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000;
+                return memcmp(&x, &bits, sizeof(bits)) == 0;
+            }) ? 0.0 : 1.0;
+        }
+        const auto zero = [](float v) { return v == 0.0f; };
+        const auto close = [&](const float * x, const float * want, size_t count) {
+            if (std::all_of(want, want + count, zero)) {
+                return std::all_of(x, x + count, zero) ? 0.0 : 1.0;
+            }
+            return nmse(x, want, count);
+        };
+        if (n != (size_t) (C*capacity)) {
+            return close(a, b, n);
+        }
+        double worst = 0.0;
+        for (int64_t row = 0; row < capacity; ++row, a += C, b += C) {
+            const bool untouched = std::all_of(b, b + C, [](float v) { return v == UNTOUCHED; });
+            worst = std::max(worst, !untouched ? close(a, b, C) : memcmp(a, b, C*sizeof(float)) == 0 ? 0.0 : 1.0);
+        }
+        return worst;
+    }
+
+    int64_t tokens() const { return form == 2 ? 2 : 1; }
+
+    void alloc_state(ggml_backend_t backend) override {
+        buf_store.reset(ggml_backend_alloc_ctx_tensors(ctx_store.get(), backend));
+        GGML_ASSERT(buf_store);
+    }
+
+    // every value is exact in BFLOAT16, but for the raw products from integers
+    void initialize_tensors(ggml_context * ctx) override {
+        const auto uniform = [] { return (rand() % 256 - 128)/128.0f; };
+        // a head's size, which sets its norm
+        const auto size = [&](int64_t head) { return values == 3 ? 1.0f/64 : values == 4 ? 64.0f : 0.5f*(1 << head % 4); };
+        const auto raw = [&](const std::string & name, int64_t c) {
+            const int64_t head = c/(name == "r" ? K_REL : D);
+            return values == 1 && head == (name == "q" || name == "r" ? 5 : 1) ? 0.0f : size(head)*uniform();
+        };
+        for (ggml_context * from : { ctx, ctx_store.get() }) {
+            for (ggml_tensor * t = ggml_get_first_tensor(from); t != nullptr; t = ggml_get_next_tensor(from, t)) {
+                if (t->op != GGML_OP_NONE || t->view_src != nullptr) {
+                    continue;
+                }
+                const std::string name = t->name;
+                const int64_t n = ggml_nelements(t);
+                std::vector<float> v(n);
+                for (int64_t i = 0; i < n; ++i) {
+                    if (name == "q" || name == "k" || name == "v" || name == "r") {
+                        v[i] = raw(name, i % t->ne[0]);
+                    } else if (name == "scale") {
+                        v[i] = 1.0f + (rand() % 64)/64.0f;
+                    } else if (name == "store") {
+                        const int64_t c = i/(TAPS - 1);
+                        v[i] = values == 2 ? 0.0f : c < 2*C ? raw("k", c % C) : uniform();
+                    } else if (name == "cache") {
+                        v[i] = UNTOUCHED;
+                    } else if (name == "mask") {
+                        v[i] = i % capacity == pos_k ? 0.0f : -INFINITY;
+                    } else {
+                        v[i] = uniform();
+                    }
+                }
+                if (t->type == GGML_TYPE_I64) {
+                    std::vector<int64_t> ids(n);
+                    for (int64_t i = 0; i < n; ++i) {
+                        ids[i] = (name == "id_k" ? pos_k : pos_v) + i;
+                    }
+                    ggml_backend_tensor_set(t, ids.data(), 0, ggml_nbytes(t));
+                } else if (t->type == GGML_TYPE_I32) {
+                    std::vector<int32_t> ids(n);
+                    for (int64_t i = 0; i < n; ++i) {
+                        ids[i] = name == "gather" ? 0 : name == "distance" ? int32_t(std::min(std::abs(pos_k - i % capacity), P))
+                               : int32_t(512*v[i]) + (v[i] == 0.0f || name == "dyn" || name == "tau" ? 0 : rand() % 2);
+                    }
+                    ggml_backend_tensor_set(t, ids.data(), 0, ggml_nbytes(t));
+                } else if (t->type == GGML_TYPE_F16) {
+                    std::vector<ggml_fp16_t> f(n);
+                    ggml_fp32_to_fp16_row(v.data(), f.data(), n);
+                    ggml_backend_tensor_set(t, f.data(), 0, ggml_nbytes(t));
+                } else {
+                    ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+                }
+            }
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        outs.clear();
+        const int64_t T = tokens();
+        const auto expand = [&](ggml_tensor * t, bool compare) {
+            if (mode == MODE_TEST) {
+                ggml_build_forward_expand(gf, t);
+                if (compare) {
+                    outs.push_back(t);
+                }
+            }
+            return t;
+        };
+        const auto leaf = [&](const char * name, ggml_type type, int64_t ne0, int64_t ne1, int64_t ne2 = 1) {
+            ggml_tensor * t = ggml_new_tensor_3d(ctx, type, ne0, ne1, ne2);
+            ggml_set_name(t, name);
+            return t;
+        };
+        // a computed row a token
+        const auto rows = [&](const char * name, int64_t ne0) {
+            return form == 1 ? ggml_scale(ctx, ggml_cast(ctx, leaf(name, GGML_TYPE_I32, ne0, T), GGML_TYPE_F32), 1.0f/512)
+                             : ggml_scale(ctx, leaf(name, GGML_TYPE_F32, ne0, T), 1.0f);
+        };
+
+        buf_store.reset();
+        ctx_store.reset(ggml_init({ /* .mem_size = */ ggml_tensor_overhead(), /* .mem_base = */ nullptr, /* .no_alloc = */ true }));
+        GGML_ASSERT(ctx_store);
+        ggml_tensor * store = ::ggml_new_tensor_2d(ctx_store.get(), GGML_TYPE_F32, WIDTH, 1);
+        ggml_set_name(store, "store");
+        expand(ggml_view_2d(ctx, store, WIDTH, 1, store->nb[1], 0), true);
+
+        ggml_tensor * history = nullptr;
+        const auto convolve = [&](ggml_tensor * cur, ggml_tensor * dynamic, int64_t offset, bool save) {
+            const int64_t c = cur->ne[0], n_kept = TAPS - 1;
+            ggml_tensor * past = ggml_view_3d(ctx, history, n_kept, c, 1, history->nb[1], history->nb[2], offset/n_kept*history->nb[1]);
+            ggml_tensor * x = ggml_concat(ctx, past, ggml_transpose(ctx, ggml_reshape_3d(ctx, cur, c, T, 1)), 0);
+            if (save) {
+                ggml_tensor * last = ggml_view_3d(ctx, x, n_kept, c, 1, x->nb[1], x->nb[2], T*x->nb[0]);
+                expand(ggml_cpy(ctx, last, ggml_view_2d(ctx, store, n_kept*c, 1, store->nb[1], offset*store->nb[0])), false);
+            }
+            ggml_tensor * out = ggml_reshape_2d(ctx, ggml_ssm_conv(ctx, x, leaf("taps", GGML_TYPE_F32, TAPS, c)), c, T);
+            if (dynamic) {
+                dynamic = ggml_reshape_3d(ctx, dynamic, TAPS, KVH, T);
+                for (int64_t lag = 0; lag < TAPS; ++lag) {
+                    ggml_tensor * tap = ggml_view_3d(ctx, dynamic, 1, KVH, T, dynamic->nb[1], dynamic->nb[2], lag*dynamic->nb[0]);
+                    ggml_tensor * window = ggml_view_3d(ctx, x, T, c, 1, x->nb[1], x->nb[2], (n_kept - lag)*x->nb[0]);
+                    window = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_transpose(ctx, window)), c/KVH, KVH, T);
+                    out = ggml_add(ctx, out, ggml_reshape_2d(ctx, ggml_mul(ctx, window, tap), c, T));
+                }
+            }
+            return ggml_scale(ctx, ggml_add(ctx, cur, out), 1.0f/sqrtf((dynamic ? 2 : 1)*TAPS + 1));
+        };
+        const auto clip = [&](ggml_tensor * cur, ggml_tensor * scale, float threshold) {
+            if (scale) {
+                cur = ggml_mul(ctx, cur, scale);
+            }
+            ggml_tensor * norm = ggml_sqrt(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, cur)));
+            norm = ggml_scale_bias(ctx, norm, 1.0f, 1e-6f);
+            ggml_tensor * factor = ggml_div(ctx, ggml_fill(ctx, norm, threshold), norm);
+            return ggml_mul(ctx, cur, ggml_clamp(ctx, factor, 0.0f, 1.0f));
+        };
+
+        ggml_tensor * tau = !whole ? nullptr : ggml_reshape_3d(ctx, ggml_scale_bias(ctx, rows("tau", 1), 0.25f, 1.0f), 1, 1, T);
+        const bool dynamic = whole && form != 6;
+        ggml_tensor * out = nullptr;
+        for (int token = 0; token < (form == 7 ? 2 : 1); ++token) {
+            // the store as build_rs() reads it
+            ggml_tensor * all = ggml_get_rows(ctx, ggml_reshape_2d(ctx, store, WIDTH, 1), leaf("gather", GGML_TYPE_I32, 1, 1));
+            history = expand(ggml_view_2d(ctx, all, WIDTH, 1, all->nb[1], 0), false);
+            history = ggml_reshape_3d(ctx, history, TAPS - 1, WIDTH/(TAPS - 1), 1);
+
+            ggml_tensor * q = rows("q", D*H);
+            ggml_tensor * k = convolve(rows("k", C), dynamic ? rows("dyn", TAPS*KVH) : nullptr, 0, true);
+            ggml_tensor * v = convolve(rows("v", C), dynamic ? rows("dyn", TAPS*KVH) : nullptr, 3*C, form != 5);
+            ggml_tensor * r = rows("r", K_REL*H);
+
+            q = clip(ggml_reshape_3d(ctx, q, D, H, T), leaf("scale", GGML_TYPE_F32, D, H), 5.0f);
+            k = clip(ggml_reshape_3d(ctx, k, D, KVH, T), nullptr, 5.0f);
+            v = ggml_rms_norm(ctx, ggml_reshape_3d(ctx, v, D, KVH, T), 1e-6f);
+            r = clip(ggml_reshape_3d(ctx, r, K_REL, H, T), leaf("scale", GGML_TYPE_F32, K_REL, H), 3.0f);
+            if (tau) {
+                q = ggml_mul(ctx, q, tau);
+                r = ggml_mul(ctx, r, tau);
+            }
+            ggml_set_name(q, "Qcur");
+            ggml_set_name(k, "Kcur");
+            ggml_set_name(v, "Vcur");
+            ggml_set_name(r, "Rcur");
+
+            // the relative-position mask, as in test_attn_step
+            ggml_tensor * table = ggml_mul_mat(ctx, ggml_pad(ctx, leaf("w", GGML_TYPE_F32, K_REL, P), 0, 1, 0, 0), r);
+            table = ggml_sub(ctx, table, ggml_reshape_3d(ctx, ggml_scale(ctx, leaf("t", GGML_TYPE_F32, H, T), 1.0f), 1, H, T));
+            table = ggml_cont(ctx, ggml_permute(ctx, table, 1, 0, 2, 3));
+            ggml_tensor * mask = ggml_get_rows(ctx, table, leaf("distance", GGML_TYPE_I32, capacity, T));
+            mask = ggml_reshape_4d(ctx, mask, H, capacity, T, 1);
+            mask = ggml_cont(ctx, ggml_permute(ctx, mask, 2, 0, 1, 3));
+            mask = ggml_cast(ctx, ggml_add(ctx, mask, leaf("mask", GGML_TYPE_F32, capacity, T)), GGML_TYPE_F16);
+
+            if (form == 8) {
+                expand(r, false);
+            }
+            expand(q, true);
+            expand(k, false);
+            expand(v, false);
+            ggml_tensor * cache[2];
+            for (int i = 0; i < 2; ++i) {
+                ggml_tensor * cur = i == 0 ? k : v;
+                cache[i] = leaf("cache", GGML_TYPE_F16, C, capacity);
+                ggml_tensor * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, T);
+                ggml_set_name(ids, i == 0 ? "id_k" : "id_v");
+                expand(ggml_set_rows(ctx, cache[i], ggml_view_2d(ctx, cur, C, T, cur->nb[2], 0), ids), false);
+                expand(ggml_view_2d(ctx, cache[i], C, capacity, cache[i]->nb[1], 0), true);
+            }
+            const auto cells = [&](ggml_tensor * t) {
+                const size_t row = ggml_row_size(t->type, C);
+                return ggml_permute(ctx, ggml_view_4d(ctx, t, D, KVH, capacity, 1, ggml_row_size(t->type, D), row, row*capacity, 0), 0, 2, 1, 3);
+            };
+            ggml_tensor * qp = ggml_permute(ctx, ggml_view_4d(ctx, q, D, H, T, 1, q->nb[1], q->nb[2], q->nb[2]*T, 0), 0, 2, 1, 3);
+            out = ggml_flash_attn_ext(ctx, qp, cells(cache[0]), cells(cache[1]), mask, 1.0f/sqrtf(D), 0.0f, 0.0f);
+            ggml_flash_attn_ext_add_sinks(out, ggml_fill(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H), 0.0f));
+            ggml_prec_set_acc(out, GGML_PREC_F32);
+            out = ggml_mul(ctx, ggml_reshape_2d(ctx, out, D*H, T), ggml_sigmoid(ctx, ggml_scale(ctx, leaf("gate", GGML_TYPE_F32, D*H, T), 1.0f)));
+            expand(out, false);
+            expand(r, true);
+            if (form == 3 || form == 4) {
+                expand(ggml_scale(ctx, form == 3 ? k : q, 2.0f), true);
+            }
+            out = expand(convolve(ggml_scale(ctx, leaf("x", GGML_TYPE_F32, 2304, T), 1.0f), nullptr, 6*C, true), true);
+        }
+        return out;
+    }
+};
+
 // Inkling 2's loop-controller gate input: two one-row RMS norms concatenated along the row.
 struct test_norm_concat : public test_case {
     const int64_t width;
@@ -14484,6 +14752,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
              {1536, 1536, 1, 2, 1},   {512, 1536, 0, 0, 2},    {512, 1536, 0, 0, 3},    {512, 1536, 0, 0, 4},    {512, 1536, 0, 0, 5},
              {512, 1536, 0, 0, 6},    {512, 1536, 0, 0, 7},    {32768, 32768, 0, 0, 0}, {26624, 32768, 2, 0, 0}, {20480, 32768, 5, 0, 0}}) {
         test_cases.emplace_back(new test_attn_step(n_kv, capacity, cells, values, form));
+    }
+    // (capacity, pos_k, pos_v, whole, values, form): both ends of a tile and of a cache, a cached program serving the next position and size; K and V
+    // written to different rows; FLOAT32 operands; two written tokens; then what is not one program
+    for (auto [capacity, pos_k, pos_v, whole, values, form] : std::vector<std::tuple<int64_t, int64_t, int64_t, bool, int, int>>{
+             {1536, 100, 100, false, 0, 0},   {1536, 0, 0, false, 2, 0},     {1536, 31, 31, false, 0, 0},   {1536, 32, 32, false, 1, 0},
+             {1536, 1535, 1535, false, 0, 0}, {512, 511, 511, false, 3, 0},  {512, 15, 16, false, 4, 0},    {8192, 5000, 5000, true, 0, 0},
+             {8192, 8191, 8191, true, 1, 0},  {8192, 0, 0, true, 2, 0},      {1536, 700, 40, true, 0, 0},   {1536, 100, 100, false, 0, 1},
+             {8192, 4999, 4999, true, 0, 1},  {8192, 77, 77, true, 1, 1},    {1536, 100, 101, false, 0, 7}, {8192, 100, 101, true, 0, 7},
+             {1536, 100, 100, false, 0, 2},   {1536, 100, 100, false, 0, 3}, {1536, 100, 100, false, 0, 4}, {1536, 100, 100, false, 0, 5},
+             {1536, 100, 100, true, 0, 6},    {1536, 100, 100, false, 0, 8}}) {
+        test_cases.emplace_back(new test_attn_inputs(capacity, pos_k, pos_v, whole, values, form));
     }
     test_cases.emplace_back(new test_head_clip(128, 24, 2, true));
     test_cases.emplace_back(new test_head_clip(16, 24, 2, true));
