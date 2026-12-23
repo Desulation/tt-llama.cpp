@@ -9095,6 +9095,7 @@ std::optional<ttnn::Tensor> ggml_metalium_kv_heads_head_major(const ggml_tensor 
 {
     const auto * meta = static_cast<const ggml_tensor_extra_metalium *>(heads->extra);
     if(meta != nullptr && meta->heads_major != nullptr && meta->tensor == nullptr) {
+        GGML_ASSERT(metalium_heads_gain(meta) == 0.0f);
         return *meta->heads_major;
     }
     if(meta != nullptr && meta->tensor != nullptr) {
@@ -9144,6 +9145,28 @@ static std::optional<ttnn::Tensor> metalium_heads_flat_rows(const ggml_tensor * 
         return std::nullopt;
     }
     return *flat;
+}
+
+void metalium_store_heads_major(ggml_tensor_extra_metalium * meta, ttnn::Tensor heads, float gain)
+{
+    if(meta->trace_anchor) {
+        GGML_ASSERT(gain == 0.0f);
+        // an anchor keeps the address a captured trace reads, in ggml's order
+        ggml_metalium_store_tensor(meta, ttnn::transpose(heads, 1, 2));
+        return;
+    }
+    meta->row_folded.reset();
+    meta->slot_rows.reset();
+    meta->group_rows.reset();
+    meta->readers_hold_rows = false;
+    meta->expert_slab = false;
+    meta->l1_handoff.reset();
+    meta->l1_handoff_copies.clear();
+    meta->gdn_heads.reset();
+    meta->output_rows_unwritten = false;
+    meta->tensor.reset();
+    meta->heads_major = std::make_shared<ttnn::Tensor>(std::move(heads));
+    meta->heads_gain = gain;
 }
 
 void ggml_metalium_attn_heads_rope(ggml_backend_metalium_context * ctx, const ggml_metalium_attn_heads_rope_operands & op)
@@ -9214,23 +9237,9 @@ void ggml_metalium_attn_heads_rope(ggml_backend_metalium_context * ctx, const gg
         held->l1_handoff.reset();
         held->l1_handoff_copies.clear();
         held->heads_major = std::make_shared<ttnn::Tensor>(metalium_rotate_heads(ctx, rotated, op.rotation));
+        held->heads_gain = 0.0f;
     }
-    if(meta->trace_anchor) {
-        // an anchor keeps the address a captured trace reads, in ggml's order
-        ggml_metalium_store_tensor(meta, ttnn::transpose(rotated, 1, 2));
-        return;
-    }
-    meta->row_folded.reset();
-    meta->slot_rows.reset();
-    meta->group_rows.reset();
-    meta->readers_hold_rows = false;
-    meta->expert_slab = false;
-    meta->l1_handoff.reset();
-    meta->l1_handoff_copies.clear();
-    meta->gdn_heads.reset();
-    meta->output_rows_unwritten = false;
-    meta->tensor.reset();
-    meta->heads_major = std::make_shared<ttnn::Tensor>(std::move(rotated));
+    metalium_store_heads_major(meta, std::move(rotated));
 }
 
 // GGML_METALIUM_SSM_SCAN_FUSED_FIDELITY: fidelity of the fused program's y reduce (LoFi, HiFi2, HiFi3 or HiFi4; default

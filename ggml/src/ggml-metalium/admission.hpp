@@ -181,6 +181,7 @@ enum class ggml_metalium_arch_path : uint8_t {
     depth_mix_rows,               // prompt-chunk depth mix as one program over 32-token row blocks, the CONCAT chain and the op chain inert
     rel_bias_rows,                // prompt-chunk relative-position attention mask as one program from w, r, the sinks, the ids and the mask
     short_conv_rows,              // prompt-chunk short convolution as one program: saved tokens, taps, residual, scale and the new saved tokens
+    qkvr_rows,                    // a prompt chunk's attention inputs (per-head clip or norm) as one program each
     COUNT,
 };
 
@@ -286,6 +287,7 @@ constexpr std::array<const char *, static_cast<size_t>(ggml_metalium_arch_path::
     "depth_mix_rows",
     "rel_bias_rows",
     "short_conv_rows",
+    "qkvr_rows",
 };
 
 constexpr const char * ggml_metalium_arch_path_name(ggml_metalium_arch_path path)
