@@ -280,6 +280,8 @@ ggml_add_backend_library(ggml-metalium
     kv_window.cpp
     heads_gate.cpp
     heads_gate_run.cpp
+    attn_step.cpp
+    attn_step_run.cpp
     mm_probe.cpp
     hc_streams.cpp
     input_device_tilize.cpp
@@ -509,6 +511,9 @@ if(GGML_METALIUM_EMBED_KERNELS)
             heads_gate_reader
             heads_gate_compute
             heads_gate_writer
+            attn_step_reader
+            attn_step_compute
+            attn_step_writer
             mm_probe_reader
             mm_probe_compute
             mm_probe_writer

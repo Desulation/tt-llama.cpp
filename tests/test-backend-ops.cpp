@@ -35,6 +35,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <random>
 #include <regex>
 #include <set>
@@ -8646,6 +8647,207 @@ struct test_qkvr_rows : public test_case {
     }
 };
 
+// Inkling 2's attention for one written token (build_layer() in src/models/inkling2.cpp, build_attn()): the bias of the cells' distances, less the
+// sink logit, plus the mask as a mask per head, the attention over the K/V cache with a zero sink, its heads gated.
+// cells: 0 in order, the last ones empty; 1 a ring that wrapped, live below distance 1024; 2 shuffled, every third masked; 3 one live cell; 4 none;
+// 5 live only in every 16th block of 32; 6 all past the bias table.
+// values: 0 random; 1 a finite mask; 2 one cell takes each head; 3 equal scores; 4 sinks that win; 5 sinks that vanish.
+// form: 0 the model's; 1 q and r from integers, which the device holds in FLOAT32 as it does the model's with tau; 2 two tokens; 3 the attention
+// read twice; 4 a sink of 3; 5 no gate; 6 the mask read twice; 7 8 query heads. Forms 2 to 7 are not attn_step programs.
+struct test_attn_step : public test_case {
+    const int64_t n_kv;
+    const int64_t capacity;
+    const int cells;
+    const int values;
+    const int form;
+    std::vector<ggml_tensor *> outs;
+
+    static constexpr int64_t D = 128, KVH = 8, K_REL = 16, P = 1024;
+
+    test_attn_step(int64_t n_kv = 512, int64_t capacity = 1536, int cells = 0, int values = 0, int form = 0)
+        : n_kv(n_kv), capacity(capacity), cells(cells), values(values), form(form) {}
+
+    std::string vars() override { return VARS_TO_STR5(n_kv, capacity, cells, values, form); }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "ATTN_STEP";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return outs; }
+
+    // the separate steps measured up to 1.1e-3, 6.8e-4, 6e-6, 2.5e-4, 1.2e-3 and 2.6e-3 on Blackhole: random values average out, and they round the scores to BFLOAT16
+    double max_nmse_err() override { return std::array<double, 6>{1.5e-3, 1e-3, 1e-5, 4e-4, 2e-3, 4e-3}[values]; }
+
+    // no live cell gives zeros, for which nmse is NaN and passes
+    double err(const float * a, const float * b, size_t n) override {
+        const auto zero = [](float v) { return v == 0.0f; };
+        if (std::all_of(b, b + n, zero)) {
+            return std::all_of(a, a + n, zero) ? 0.0 : 1.0;
+        }
+        return nmse(a, b, n);
+    }
+
+    int64_t tokens() const { return form == 2 ? 2 : 1; }
+    int64_t heads()  const { return form == 7 ? 8 : 24; }
+
+    // the distance of each cell and whether it is live
+    std::vector<std::pair<int32_t, bool>> layout() const {
+        std::vector<std::pair<int32_t, bool>> out(n_kv, { int32_t(P), false });
+        const auto put = [&](int64_t j, int64_t distance, bool live) { out[j] = { int32_t(std::min(distance, P)), live }; };
+        const int64_t used = n_kv - (n_kv > 100 ? 100 : 5);
+        std::vector<int64_t> order(n_kv);
+        std::iota(order.begin(), order.end(), 0);
+        if (cells == 2) {
+            for (int64_t i = n_kv - 1; i > 0; --i) {
+                std::swap(order[i], order[rand() % (i + 1)]);
+            }
+        }
+        for (int64_t j = 0; j < n_kv; ++j) {
+            switch (cells) {
+                case 0: if (j < used) { put(j, used - 1 - j, true); } break;
+                case 1: { const int64_t d = (332 - j + n_kv) % n_kv; put(j, d, d < P); } break;
+                case 2: put(j, order[j], j % 3 != 0); break;
+                case 3: if (j == n_kv - 5) { put(j, 0, true); } break;
+                case 5: put(j, n_kv - 1 - j, j/32 % 16 == 3); break;
+                case 6: put(j, P, true); break;
+                default: break;
+            }
+        }
+        return out;
+    }
+
+    // every value is exact in BFLOAT16
+    void initialize_tensors(ggml_context * ctx) override {
+        const auto lay = layout();
+        const int64_t H = heads(), T = tokens(), G = H/KVH;
+        const auto uniform = [] { return (rand() % 256 - 128)/128.0f; };
+        std::vector<float> q(D*H*T), r(K_REL*H*T);
+        for (float & v : q) { v = values == 3 ? 0.0f : 4.0f*uniform(); }
+        for (float & v : r) { v = values == 3 ? 0.0f : uniform(); }
+        std::vector<int64_t> live;
+        for (int64_t j = 0; j < n_kv; ++j) {
+            if (lay[j].second) {
+                live.push_back(j);
+            }
+        }
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE || t->view_src != nullptr) {
+                continue;
+            }
+            const std::string name = t->name;
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int32_t> v(ggml_nelements(t));
+                for (size_t i = 0; i < v.size(); ++i) {
+                    v[i] = name == "q" ? int32_t(q[i]*32) : name == "r" ? int32_t(r[i]*128) : lay[i % n_kv].first;
+                }
+                ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+                continue;
+            }
+            std::vector<float> v(ggml_nelements(t));
+            for (size_t i = 0; i < v.size(); ++i) {
+                const int64_t cell = i/t->ne[0];
+                if (name == "q") {
+                    v[i] = q[i];
+                } else if (name == "r") {
+                    v[i] = r[i];
+                } else if (name == "t") {
+                    v[i] = values == 4 ? 20.0f : values == 5 ? -20.0f : 2.0f*uniform();
+                } else if (name == "mask") {
+                    v[i] = !lay[i % n_kv].second ? -INFINITY : values == 1 ? 4.0f*uniform() : 0.0f;
+                } else if (name == "k" || name == "v") {
+                    v[i] = cell >= n_kv ? 1000.0f : !lay[cell].second ? 500.0f : uniform();
+                } else {
+                    v[i] = name == "gate" ? 4.0f*uniform() : uniform();
+                }
+            }
+            if (name == "k" && values == 2) {
+                // one cell a head, its K along the head's query
+                for (int64_t h = 0; h < H; ++h) {
+                    float norm = 0.0f;
+                    for (int64_t d = 0; d < D; ++d) {
+                        norm += q[h*D + d]*q[h*D + d];
+                    }
+                    float * k = v.data() + live[h*37 % live.size()]*D*KVH + h/G*D;
+                    for (int64_t d = 0; d < D; ++d) {
+                        k[d] = std::round(q[h*D + d]*8.0f/std::sqrt(norm)*64.0f)/64.0f;
+                    }
+                }
+            }
+            if (t->type == GGML_TYPE_F16) {
+                std::vector<ggml_fp16_t> f(v.size());
+                ggml_fp32_to_fp16_row(v.data(), f.data(), v.size());
+                ggml_backend_tensor_set(t, f.data(), 0, ggml_nbytes(t));
+            } else {
+                ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+            }
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        outs.clear();
+        const int64_t H = heads(), T = tokens();
+        const auto compare = [&](ggml_tensor * t) {
+            if (mode == MODE_TEST) {
+                ggml_build_forward_expand(gf, t);
+                outs.push_back(t);
+            }
+            return t;
+        };
+        const auto leaf = [&](const char * name, ggml_type type, int64_t ne0, int64_t ne1, int64_t ne2 = 1) {
+            ggml_tensor * t = ggml_new_tensor_3d(ctx, type, ne0, ne1, ne2);
+            ggml_set_name(t, name);
+            return t;
+        };
+        // computed tensors: one token's values a row; a row for each head
+        const auto rows = [&](const char * name, int64_t ne0) { return ggml_scale(ctx, leaf(name, GGML_TYPE_F32, ne0, T), 1.0f); };
+        const auto by_head = [&](const char * name, int64_t ne0, float unit) {
+            return form == 1 ? ggml_scale(ctx, ggml_cast(ctx, leaf(name, GGML_TYPE_I32, ne0, H, T), GGML_TYPE_F32), unit)
+                             : ggml_scale(ctx, leaf(name, GGML_TYPE_F32, ne0, H, T), 1.0f);
+        };
+        const auto cache = [&](const char * name) {
+            ggml_tensor * t = leaf(name, GGML_TYPE_F16, D*KVH, capacity);
+            const size_t row = ggml_row_size(t->type, D*KVH);
+            return ggml_permute(ctx, ggml_view_4d(ctx, t, D, KVH, n_kv, 1, ggml_row_size(t->type, D), row, row*n_kv, 0), 0, 2, 1, 3);
+        };
+
+        ggml_tensor * q = by_head("q", D, 1.0f/32);
+        ggml_tensor * r = by_head("r", K_REL, 1.0f/128);
+        ggml_tensor * t = rows("t", H);
+
+        ggml_tensor * table = ggml_mul_mat(ctx, ggml_pad(ctx, leaf("w", GGML_TYPE_F32, K_REL, P), 0, 1, 0, 0), r);
+        table = ggml_sub(ctx, table, ggml_reshape_3d(ctx, t, 1, H, T));
+        table = ggml_cont(ctx, ggml_permute(ctx, table, 1, 0, 2, 3));
+        ggml_tensor * kq_b = ggml_get_rows(ctx, table, leaf("ids", GGML_TYPE_I32, n_kv, T));
+        kq_b = ggml_reshape_4d(ctx, kq_b, H, n_kv, T, 1);
+        kq_b = ggml_cont(ctx, ggml_permute(ctx, kq_b, 2, 0, 1, 3));
+        ggml_tensor * mask = ggml_add(ctx, kq_b, leaf("mask", GGML_TYPE_F32, n_kv, T));
+        if (form == 6) {
+            compare(ggml_exp(ctx, mask));
+        }
+        mask = ggml_cast(ctx, mask, GGML_TYPE_F16);
+
+        q = ggml_permute(ctx, ggml_view_4d(ctx, q, D, H, T, 1, q->nb[1], q->nb[2], q->nb[2]*T, 0), 0, 2, 1, 3);
+        ggml_tensor * k = cache("k");
+        ggml_tensor * v = cache("v");
+        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, mask, 1.0f/sqrtf(D), 0.0f, 0.0f);
+        ggml_flash_attn_ext_add_sinks(out, ggml_fill(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H), form == 4 ? 3.0f : 0.0f));
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        ggml_set_name(out, "attn");
+        if (form == 5) {
+            return compare(out);
+        }
+        if (form == 3) {
+            compare(ggml_scale(ctx, out, 2.0f));
+        }
+        out = ggml_mul(ctx, ggml_reshape_2d(ctx, out, D*H, T), ggml_sigmoid(ctx, rows("gate", D*H)));
+        ggml_set_name(out, "out");
+        return compare(out);
+    }
+};
+
 // Inkling 2's loop-controller gate input: two one-row RMS norms concatenated along the row.
 struct test_norm_concat : public test_case {
     const int64_t width;
@@ -14271,6 +14473,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
              {1, 33, true, 1},   {0, 33, true, 6},  {1, 3, true, 6},   {1, 12, true, 6},  {1, 33, true, 6},  {1, 512, true, 6},
              {1, 33, false, 7}}) {
         test_cases.emplace_back(new test_qkvr_rows(kind, t, tau, form));
+    }
+    // (n_kv, capacity, cells, values, form): the used cells going up and down in one process as a cached program must serve the next;
+    // where the live cells are; the scores; FLOAT32 q and r; then what is not one program
+    for (auto [n_kv, capacity, cells, values, form] : std::vector<std::tuple<int64_t, int64_t, int, int, int>>{
+             {512, 1536, 0, 0, 0},    {32, 32, 0, 3, 0},       {256, 1536, 0, 0, 0},    {512, 512, 2, 0, 0},     {1280, 1280, 1, 0, 0},
+             {1536, 1536, 1, 0, 0},   {1536, 1536, 2, 1, 0},   {13312, 32768, 0, 0, 0}, {13312, 32768, 2, 0, 0}, {13312, 13312, 6, 0, 0},
+             {512, 1536, 3, 0, 0},    {512, 1536, 4, 0, 0},    {1536, 1536, 5, 0, 0},   {512, 1536, 5, 1, 0},    {512, 1536, 0, 2, 0},
+             {512, 1536, 0, 4, 0},    {512, 1536, 0, 5, 0},    {1536, 1536, 1, 3, 0},   {512, 1536, 0, 0, 1},    {13312, 32768, 0, 1, 1},
+             {1536, 1536, 1, 2, 1},   {512, 1536, 0, 0, 2},    {512, 1536, 0, 0, 3},    {512, 1536, 0, 0, 4},    {512, 1536, 0, 0, 5},
+             {512, 1536, 0, 0, 6},    {512, 1536, 0, 0, 7},    {32768, 32768, 0, 0, 0}, {26624, 32768, 2, 0, 0}, {20480, 32768, 5, 0, 0}}) {
+        test_cases.emplace_back(new test_attn_step(n_kv, capacity, cells, values, form));
     }
     test_cases.emplace_back(new test_head_clip(128, 24, 2, true));
     test_cases.emplace_back(new test_head_clip(16, 24, 2, true));
