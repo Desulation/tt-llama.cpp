@@ -3468,7 +3468,8 @@ private:
             const std::vector<ggml_tensor *> * all = facts.readers_of(t);
             return all != nullptr && all->size() == 1 && facts.is_private(t) ? all->front() : nullptr;
         };
-        const ggml_tensor * permute = reader(q);
+        // only a result held head-major says that it carries the scale
+        const ggml_tensor * permute = q->ne[0] % tt::constants::TILE_WIDTH == 0 ? reader(q) : nullptr;
         if (permute != nullptr && permute->op == GGML_OP_VIEW && ggml_metalium_attn_heads_holder(permute) == q) {
             permute = reader(permute);
         }

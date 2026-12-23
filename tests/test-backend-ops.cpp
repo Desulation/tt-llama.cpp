@@ -8460,7 +8460,8 @@ struct test_short_conv_rows : public test_case {
 // Inkling 2's attention inputs over a prompt chunk (src/models/inkling2.cpp): each head's norm clipped, or its RMS norm, from the flat projection rows.
 // kind: 0 R's clip; 1 Q, K and V through the K/V cache into the attention; 2 V's norm into a cache.
 // form: 0 the model's; 1 (kind 1) Q also read by a CONT; 2 (kind 1) no sinks; 3 (kind 0) the clip's norm read twice; 4 (kind 0) one scale row for all heads;
-// 5 (kind 2) heads of 256. Forms 3 to 5 are not qkvr_rows programs.
+// 5 (kind 2) heads of 256; 6 the rows and tau from integers, which the device holds in FLOAT32 as it does the model's K, V and tau, and
+// a sink of 3; 7 (kind 1) heads of 16. Forms 3 to 5 are not qkvr_rows programs.
 struct test_qkvr_rows : public test_case {
     const int kind;
     const int64_t n_tokens;
@@ -8488,7 +8489,7 @@ struct test_qkvr_rows : public test_case {
 
     // the attention's own error is larger, 4.5e-4 to 5.1e-4 (no other output has its size)
     double err(const float * a, const float * b, size_t n) override {
-        return nmse(a, b, n) / (kind == 1 && n == size_t(128*24*n_tokens) ? 30 : 1);
+        return nmse(a, b, n) / (kind == 1 && n == size_t((form == 7 ? 16 : 128)*24*n_tokens) ? 30 : 1);
     }
 
     // the inputs are exact in BF16
@@ -8504,6 +8505,17 @@ struct test_qkvr_rows : public test_case {
                     ids[i] = 100 + i;
                 }
                 ggml_backend_tensor_set(t, ids.data(), 0, ggml_nbytes(t));
+                continue;
+            }
+            if (t->type == GGML_TYPE_I32) {
+                // the values below times 512 (x) or 128 (tau - 1)
+                std::vector<int32_t> v(ggml_nelements(t));
+                for (size_t i = 0; i < v.size(); ++i) {
+                    const int64_t row = i / t->ne[0], col = i % t->ne[0];
+                    const bool zero = row == 1 && col < t->ne[0] / (kind == 0 ? 24 : 8);
+                    v[i] = name == "tau" ? rand() % 64 - 32 : zero ? 0 : (rand() % 256 - 128) * (row % 2 == 1 ? 8 : 1);
+                }
+                ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
                 continue;
             }
             const bool rows = name == "x";
@@ -8553,7 +8565,9 @@ struct test_qkvr_rows : public test_case {
         };
         // a computed tensor of the heads side by side, split
         auto heads = [&](int64_t d, int64_t h) {
-            return ggml_reshape_3d(ctx, ggml_scale(ctx, leaf("x", GGML_TYPE_F32, d*h, T), 1.0f), d, h, T);
+            ggml_tensor * x = form == 6 ? ggml_scale(ctx, ggml_cast(ctx, leaf("x", GGML_TYPE_I32, d*h, T), GGML_TYPE_F32), 1.0f/512)
+                                        : ggml_scale(ctx, leaf("x", GGML_TYPE_F32, d*h, T), 1.0f);
+            return ggml_reshape_3d(ctx, x, d, h, T);
         };
         auto clip = [&](ggml_tensor * cur, ggml_tensor * scale, float threshold) {
             if (scale) {
@@ -8571,7 +8585,8 @@ struct test_qkvr_rows : public test_case {
             if (!tau) {
                 return cur;
             }
-            ggml_tensor * t = ggml_scale_bias(ctx, ggml_reshape_1d(ctx, leaf("tau", GGML_TYPE_F32, T, 1), T), 0.25f, 1.0f);
+            ggml_tensor * t = ggml_reshape_1d(ctx, leaf("tau", form == 6 ? GGML_TYPE_I32 : GGML_TYPE_F32, T, 1), T);
+            t = form == 6 ? ggml_scale_bias(ctx, ggml_cast(ctx, t, GGML_TYPE_F32), 1.0f/128, 1.0f) : ggml_scale_bias(ctx, t, 0.25f, 1.0f);
             return ggml_mul(ctx, cur, ggml_reshape_3d(ctx, t, 1, 1, T));
         };
 
@@ -8597,9 +8612,10 @@ struct test_qkvr_rows : public test_case {
             return store(ggml_reshape_2d(ctx, leaf("cache", GGML_TYPE_F16, d*8, n_cells), d*8, n_cells), v);
         }
 
-        ggml_tensor * q = times_tau(clip(heads(128, 24), leaf("scale", GGML_TYPE_F32, 128, 24), 5.0f));
-        ggml_tensor * k = clip(heads(128, 8), nullptr, 5.0f);
-        ggml_tensor * v = ggml_rms_norm(ctx, heads(128, 8), 1e-6f);
+        const int64_t d = form == 7 ? 16 : 128;
+        ggml_tensor * q = times_tau(clip(heads(d, 24), leaf("scale", GGML_TYPE_F32, d, 24), 5.0f));
+        ggml_tensor * k = clip(heads(d, 8), nullptr, 5.0f);
+        ggml_tensor * v = ggml_rms_norm(ctx, heads(d, 8), 1e-6f);
         ggml_set_name(q, "Qcur");
         ggml_set_name(k, "Kcur");
         ggml_set_name(v, "Vcur");
@@ -8607,18 +8623,18 @@ struct test_qkvr_rows : public test_case {
         expand(v, false);
         expand(k, false);
 
-        ggml_tensor * cache_k = leaf("cache", GGML_TYPE_F16, 1024, n_cells);
-        ggml_tensor * cache_v = leaf("cache", GGML_TYPE_F16, 1024, n_cells);
+        ggml_tensor * cache_k = leaf("cache", GGML_TYPE_F16, d*8, n_cells);
+        ggml_tensor * cache_v = leaf("cache", GGML_TYPE_F16, d*8, n_cells);
         store(cache_k, k);
         store(cache_v, v);
         auto cells = [&](ggml_tensor * cache) {
-            const size_t row = ggml_row_size(cache->type, 1024);
-            return ggml_permute(ctx, ggml_view_4d(ctx, cache, 128, 8, n_cells, 1, ggml_row_size(cache->type, 128), row, row*n_cells, 0), 0, 2, 1, 3);
+            const size_t row = ggml_row_size(cache->type, d*8);
+            return ggml_permute(ctx, ggml_view_4d(ctx, cache, d, 8, n_cells, 1, ggml_row_size(cache->type, d), row, row*n_cells, 0), 0, 2, 1, 3);
         };
         ggml_tensor * mask = leaf("mask", GGML_TYPE_F16, n_cells, T, 24);
-        ggml_tensor * sinks = form == 2 ? nullptr : ggml_fill(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 24), 0.0f);
-        ggml_tensor * qp = ggml_permute(ctx, ggml_view_4d(ctx, q, 128, 24, T, 1, q->nb[1], q->nb[2], q->nb[2]*T, 0), 0, 2, 1, 3);
-        ggml_tensor * out = ggml_flash_attn_ext(ctx, qp, cells(cache_k), cells(cache_v), mask, 1.0f/sqrtf(128), 0.0f, 0.0f);
+        ggml_tensor * sinks = form == 2 ? nullptr : ggml_fill(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 24), form == 6 ? 3.0f : 0.0f);
+        ggml_tensor * qp = ggml_permute(ctx, ggml_view_4d(ctx, q, d, 24, T, 1, q->nb[1], q->nb[2], q->nb[2]*T, 0), 0, 2, 1, 3);
+        ggml_tensor * out = ggml_flash_attn_ext(ctx, qp, cells(cache_k), cells(cache_v), mask, 1.0f/sqrtf(d), 0.0f, 0.0f);
         ggml_flash_attn_ext_add_sinks(out, sinks);
         ggml_prec_set_acc(out, GGML_PREC_F32);
         ggml_set_name(out, "kqv_out");
@@ -14251,7 +14267,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
              {0, 3, true, 0},    {0, 232, true, 0}, {1, 512, false, 0}, {1, 2, false, 0}, {1, 3, false, 0},  {1, 4, false, 0},
              {1, 12, false, 0},  {1, 31, false, 0}, {1, 32, false, 0}, {1, 33, false, 0}, {1, 64, false, 0}, {1, 232, false, 0},
              {1, 512, true, 0},  {1, 4, true, 0},   {1, 33, true, 0},  {0, 1, false, 0},  {1, 1, false, 0},  {1, 64, false, 1},
-             {1, 4, false, 1},   {1, 64, false, 2}, {0, 33, false, 3}, {0, 33, false, 4}, {2, 64, false, 0}, {2, 64, false, 5}}) {
+             {1, 4, false, 1},   {1, 64, false, 2}, {0, 33, false, 3}, {0, 33, false, 4}, {2, 64, false, 0}, {2, 64, false, 5},
+             {1, 33, true, 1},   {0, 33, true, 6},  {1, 3, true, 6},   {1, 12, true, 6},  {1, 33, true, 6},  {1, 512, true, 6},
+             {1, 33, false, 7}}) {
         test_cases.emplace_back(new test_qkvr_rows(kind, t, tau, form));
     }
     test_cases.emplace_back(new test_head_clip(128, 24, 2, true));
