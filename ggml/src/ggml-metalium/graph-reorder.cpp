@@ -405,8 +405,11 @@ static void metalium_reorder_collect_effective_read(
         return;
     }
     if(compiler != nullptr && compiler->isInert(tensor)) {
+        // (ggml_cast's CPY lists itself as its src[1])
         for(int i = 0; i < GGML_MAX_SRC; i++) {
-            metalium_reorder_collect_effective_read(tensor->src[i], compiler, out);
+            if(tensor->src[i] != tensor) {
+                metalium_reorder_collect_effective_read(tensor->src[i], compiler, out);
+            }
         }
         return;
     }
