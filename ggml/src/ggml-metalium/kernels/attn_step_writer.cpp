@@ -34,6 +34,7 @@ void zero(uint32_t dst, uint32_t bytes) {
 }  // namespace
 
 void kernel_main() {
+    reset_noc_trid_barrier_counter();   // before any read or write
     constexpr uint32_t group = get_named_compile_time_arg_val("group");
     constexpr uint32_t max_group = get_named_compile_time_arg_val("max_group");
     constexpr uint32_t batch = get_named_compile_time_arg_val("batch");
@@ -113,7 +114,6 @@ void kernel_main() {
         }
     }
 
-    reset_noc_trid_barrier_counter();
     const uint32_t v_l1 = get_write_ptr(cb_v);
     uint32_t slot = 0, in_flight = 0;   // the next batch's place in cb_v, the batches read into those before it
     auto finish_oldest = [&]() {
