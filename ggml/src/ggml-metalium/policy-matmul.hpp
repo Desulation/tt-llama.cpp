@@ -1293,6 +1293,17 @@ inline bool ggml_metalium_qkvr_rows_admits(
         reason != nullptr ? reason : &unused);
 }
 
+inline bool ggml_metalium_attn_step_admits(
+        ggml_metalium_arch_switch switch_setting,
+        const ggml_metalium_admission & admission,
+        const char ** reason)
+{
+    const char * unused = nullptr;
+    return ggml_metalium_arch_switch_admits(switch_setting, ggml_metalium_arch_path::attn_step, admission,
+        "the one-token attention program is switched off (GGML_METALIUM_ATTN_STEP=0)",
+        reason != nullptr ? reason : &unused);
+}
+
 inline bool ggml_metalium_norm_narrow_handoff_admits(
         ggml_metalium_arch_switch switch_setting,
         const ggml_metalium_admission & admission,
