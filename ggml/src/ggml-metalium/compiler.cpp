@@ -26,6 +26,8 @@
 #include "depth_mix_rows.hpp"
 #include "rel_bias_rows.hpp"
 #include "short_conv_rows.hpp"
+#include "qkvr-rows.hpp"
+#include "qkvr_rows.hpp"
 #include "depth-mix.hpp"
 #include "norm_concat.hpp"
 #include "ctrl_gate.hpp"
@@ -3391,6 +3393,95 @@ public:
                 });
         }
         return kv;
+    }
+};
+
+// GGML_METALIUM_QKVR_ROWS, tri-state: unset takes the device's verdict of the qkvr_rows path, 1 makes each of Inkling 2's attention
+// inputs of a prompt chunk with one qkvr_rows program, 0 runs the op chain. Off in the precise mode, which holds them in FLOAT32.
+static const ggml_metalium_arch_switch g_qkvr_rows_switch = ggml_metalium_env_switch("GGML_METALIUM_QKVR_ROWS");
+
+// The Q, K, V and R of a chunk (qkvr-rows.hpp) as one qkvr_rows program each (qkvr_rows.hpp). Heads of 128 are held head-major,
+// as the attention's q permute and the paired KV writer read them; R in ggml's order, as rel_bias_rows reads it.
+class QkvrRowsLowering final : public FusionLoweringBase {
+public:
+    using Site = ggml_metalium_qkvr_site;
+
+    std::string_view name() const override { return "qkvr_rows"; }
+    std::optional<FusionCandidate> matchFusion(ggml_tensor * node, const FusionFacts & facts,
+                                               MetaliumFusionSites & sites) const override {
+        GGML_UNUSED(sites);
+        std::optional<Site> site = match(node, facts);
+        if (!site) {
+            return std::nullopt;
+        }
+        FusionCandidate candidate;
+        candidate.kill_requests = std::move(site->kill);
+        candidate.internal_kill_requests = std::move(site->internal);
+        for (ggml_tensor * t : { site->flat, site->scale, site->tau }) {
+            if (t != nullptr) {
+                candidate.root_reads.push_back(t);
+            }
+        }
+        return candidate;
+    }
+    bool bindFusion(ggml_tensor * node, const FusionFacts & facts, MetaliumFusionSites & sites) const override {
+        std::optional<Site> site = match(node, facts);
+        if (!site) {
+            return false;
+        }
+        sites.bind<Site>(node, std::move(*site));
+        return true;
+    }
+    bool lowerFusion(ggml_backend_metalium_context * ctx, ggml_tensor * node, MetaliumFusionSites & sites) const override {
+        const Site * site = sites.find<Site>(node);
+        return site != nullptr && apply(ctx, *site);
+    }
+
+private:
+    static std::optional<Site> match(ggml_tensor * node, const FusionFacts & facts) {
+        if ((node->op != GGML_OP_MUL && node->op != GGML_OP_RMS_NORM) || ggml_metalium_precise_mode() || facts.admission == nullptr ||
+            !ggml_metalium_qkvr_rows_admits(g_qkvr_rows_switch, *facts.admission, nullptr)) {
+            return std::nullopt;
+        }
+        if (node->op == GGML_OP_RMS_NORM) {
+            return HeadClipLowering::kv_writes_only(node, facts) ? ggml_metalium_match_qkvr_norm(node) : std::nullopt;
+        }
+        const auto uses = [&](const ggml_tensor * t) { return facts.readers(t); };
+        std::optional<Site> site = ggml_metalium_match_qkvr_clip(node, uses);
+        // a clip whose one reader multiplies it by tau is that reader's
+        const std::vector<ggml_tensor *> * readers = site && site->tau == nullptr ? facts.readers_of(node) : nullptr;
+        if (readers != nullptr && readers->size() == 1 && ggml_metalium_match_qkvr_clip(readers->front(), uses).has_value()) {
+            return std::nullopt;
+        }
+        return site;
+    }
+
+    static bool apply(ggml_backend_metalium_context * ctx, const Site & site) {
+        GGML_METALIUM_OP_SANITY_CHECK(site.root);
+        const uint32_t D = (uint32_t) site.root->ne[0], H = (uint32_t) site.root->ne[1], T = (uint32_t) site.root->ne[2];
+        const ttnn::Tensor x = metalium_dram_tile_operand(site.flat, ttnn::Shape({1, 1, T, H * D}));
+        std::optional<ttnn::Tensor> scale, tau;
+        if (site.scale != nullptr) {
+            scale = metalium_dram_tile_operand(site.scale, ttnn::Shape({1, 1, H, D}));
+        }
+        if (site.tau != nullptr) {
+            tau = metalium_dram_tile_operand(site.tau, ttnn::Shape({1, 1, 1, T}));
+        }
+        if (const char * refusal = ttggml::qkvr_rows_operand_refusal(x, scale, tau, H)) {
+            GGML_ABORT("qkvr_rows: %s", refusal);
+        }
+        ttnn::Tensor out = ttggml::qkvr_rows(x, scale, tau, H, site.norm, site.eps, site.threshold, 1.0f);
+        ctx->dev_ctx->admission.mark_taken(ggml_metalium_arch_path::qkvr_rows);
+        auto * meta = (ggml_tensor_extra_metalium *) site.root->extra;
+        if (D % tt::constants::TILE_WIDTH == 0) {
+            metalium_store_heads_major(meta, std::move(out));
+        } else {
+            ggml_metalium_store_tensor(meta, reshape_tt_tensor_into_ggml(out, site.root));
+        }
+        const auto held = [](const std::optional<ttnn::Tensor> & t) { return t ? fmt::format("{}", t->dtype()) : std::string("none"); };
+        metalium_log_once(fmt::format("qkvr_rows: one program, {} heads of {}, {}, x {} scale {} tau {}", H, D, site.norm ? "norm" : "clip",
+                                      x.dtype(), held(scale), held(tau)));
+        return true;
     }
 };
 
@@ -10567,6 +10658,7 @@ MetaliumLoweringSet::MetaliumLoweringSet(const ggml_metalium_admission * admissi
     lowerings_.push_back(std::make_unique<RelBiasRowsLowering>());
     // ahead of the elementwise and row-reduce fusions that would claim the clip's nodes
     lowerings_.push_back(std::make_unique<HeadClipLowering>());
+    lowerings_.push_back(std::make_unique<QkvrRowsLowering>());
     // ahead of the norm fusions that would claim a per-head RMS_NORM
     lowerings_.push_back(std::make_unique<HeadRmsKvLowering>());
     // ahead of the norm fusions that would claim the controller's RMS_NORMs

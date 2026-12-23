@@ -254,7 +254,7 @@ struct ggml_tensor_extra_metalium {
     // That merged store as K-groups [1, S, 2 P, K / S] (gdn_ab_split_k).
     std::shared_ptr<ttnn::Tensor> gdn_ab_split;
     bool output_rows_unwritten = false;
-    // ROPE result held head-major [1, H, T, D]; any read but PERMUTE(0, 2, 1, 3) converts it into `tensor`.
+    // ROPE or qkvr_rows result held head-major [1, H, T, D]; any read but PERMUTE(0, 2, 1, 3) and the paired KV writer's converts it into `tensor`.
     std::shared_ptr<ttnn::Tensor> heads_major;
     std::shared_ptr<ttnn::Tensor> streams_rows;
     uint32_t streams_hc = 0;
@@ -1338,6 +1338,8 @@ bool ggml_metalium_can_narrow_dram_interleaved(
         uint32_t length);
 std::shared_ptr<ttnn::Tensor> metalium_row_held_rows(const ggml_tensor * tensor);
 void metalium_heads_major_materialize(ggml_tensor_extra_metalium * meta);
+// Stores a result [1, H, T, D] head-major alone; for a trace anchor in ggml's order.
+void metalium_store_heads_major(ggml_tensor_extra_metalium * meta, ttnn::Tensor heads);
 std::shared_ptr<ttnn::Tensor> realize_ggml_view_impl(const ggml_tensor* tensor);
 const ggml_tensor * metalium_persistent_leaf(const ggml_tensor * tensor);
 void ggml_metalium_rs_write_rows(ggml_tensor_extra_metalium * store, const ggml_metalium_rs_row_plan & plan,
