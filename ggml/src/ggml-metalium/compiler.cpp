@@ -20,6 +20,8 @@
 #include "ctrl-tail.hpp"
 #include "heads-gate.hpp"
 #include "heads_gate.hpp"
+#include "attn-step.hpp"
+#include "attn_step.hpp"
 #include "mm_probe.hpp"
 #include "ctrl_tail.hpp"
 #include "depth_mix.hpp"
@@ -4063,6 +4065,59 @@ private:
             return std::nullopt;
         }
         return ggml_metalium_match_heads_gate(node, [&](const ggml_tensor * t) { return facts.readers(t); });
+    }
+};
+
+// GGML_METALIUM_ATTN_STEP, tri-state: unset takes the device's verdict of the attn_step path, 1 runs Inkling 2's one-token attention as one
+// attn_step program, 0 as its separate steps. Off in the precise mode, which holds the operands in FLOAT32.
+static const ggml_metalium_arch_switch g_attn_step_switch = ggml_metalium_env_switch("GGML_METALIUM_ATTN_STEP");
+
+// One token's attention from q, r and the sinks to the gated heads (attn-step.hpp) as one attn_step program (attn_step.hpp, attn_step_run.cpp)
+// that reads the K/V caches in place. Ahead of RelBiasMaskLowering and HeadsGateLowering, which take the same nodes.
+class AttnStepLowering final : public FusionLoweringBase {
+public:
+    std::string_view name() const override { return "attn_step"; }
+    std::optional<FusionCandidate> matchFusion(ggml_tensor * node, const FusionFacts & facts,
+                                               MetaliumFusionSites & sites) const override {
+        GGML_UNUSED(sites);
+        std::optional<ggml_metalium_attn_step_site> site = match(node, facts);
+        if (!site) {
+            return std::nullopt;
+        }
+        FusionCandidate candidate;
+        candidate.kill_requests = std::move(site->kill);
+        candidate.internal_kill_requests = std::move(site->internal);
+        const ggml_metalium_rel_bias_mask_site & mask = site->mask;
+        candidate.root_reads = { mask.fa->src[0], mask.fa->src[0]->src[0], mask.fa->src[1], mask.fa->src[2], mask.fa->src[4], mask.fold_w,
+                                 mask.fold_r, mask.table_mm->src[0], mask.sinks, mask.ids, mask.mask, site->gate.gate };
+        return candidate;
+    }
+    bool bindFusion(ggml_tensor * node, const FusionFacts & facts, MetaliumFusionSites & sites) const override {
+        std::optional<ggml_metalium_attn_step_site> site = match(node, facts);
+        if (!site) {
+            return false;
+        }
+        sites.bind<ggml_metalium_attn_step_site>(node, std::move(*site));
+        return true;
+    }
+    bool lowerFusion(ggml_backend_metalium_context * ctx, ggml_tensor * node, MetaliumFusionSites & sites) const override {
+        const ggml_metalium_attn_step_site * site = sites.find<ggml_metalium_attn_step_site>(node);
+        if (site == nullptr) {
+            return false;
+        }
+        GGML_METALIUM_OP_SANITY_CHECK(site->gate.root);
+        ggml_metalium_attn_step_run(ctx, *site);
+        return true;
+    }
+
+private:
+    static std::optional<ggml_metalium_attn_step_site> match(ggml_tensor * node, const FusionFacts & facts) {
+        if (node->op != GGML_OP_MUL || ggml_metalium_precise_mode() || facts.admission == nullptr ||
+            !ggml_metalium_attn_step_admits(g_attn_step_switch, *facts.admission, nullptr)) {
+            return std::nullopt;
+        }
+        return ggml_metalium_match_attn_step(node, [&](const ggml_tensor * t) { return facts.readers(t); },
+                                             [&](const ggml_tensor * t) { return facts.readers_of(t); });
     }
 };
 
@@ -10687,6 +10742,8 @@ MetaliumLoweringSet::MetaliumLoweringSet(const ggml_metalium_admission * admissi
     // ahead of the scale and activation fusions that would claim the SITU chain's SCALEs, TANHs and SIGMOID
     lowerings_.push_back(std::make_unique<MoeSituLowering>());
     // ahead of the elementwise and view fusions that would claim the bias's SUB, CONTs or the mask's ADD
+    // One token's whole attention, ahead of its mask's and its gate's own fusions.
+    lowerings_.push_back(std::make_unique<AttnStepLowering>());
     lowerings_.push_back(std::make_unique<RelBiasMaskLowering>());
     lowerings_.push_back(std::make_unique<RelBiasRowsLowering>());
     // ahead of the elementwise and row-reduce fusions that would claim the clip's nodes
