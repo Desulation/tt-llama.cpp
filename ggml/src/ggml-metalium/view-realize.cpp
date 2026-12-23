@@ -278,6 +278,9 @@ std::shared_ptr<ttnn::Tensor> realize_ggml_handoff_as(const ggml_tensor* tensor,
 void metalium_heads_major_materialize(ggml_tensor_extra_metalium * meta)
 {
     if(meta != nullptr && meta->heads_major != nullptr && meta->tensor == nullptr) {
+        if(metalium_heads_gain(meta) != 0.0f) {
+            GGML_ABORT("metalium: a query that carries the attention's scale is read outside its attention");
+        }
         meta->tensor = std::make_shared<ttnn::Tensor>(ttnn::transpose(*meta->heads_major, 1, 2));
     }
     // hyper-connection streams held as their token rows alone turned into [1, T, hc, n_embd]: once

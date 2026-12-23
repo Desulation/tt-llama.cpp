@@ -3401,10 +3401,13 @@ public:
 static const ggml_metalium_arch_switch g_qkvr_rows_switch = ggml_metalium_env_switch("GGML_METALIUM_QKVR_ROWS");
 
 // The Q, K, V and R of a chunk (qkvr-rows.hpp) as one qkvr_rows program each (qkvr_rows.hpp). Heads of 128 are held head-major,
-// as the attention's q permute and the paired KV writer read them; R in ggml's order, as rel_bias_rows reads it.
+// as the attention's q permute and the paired KV writer read them; R in ggml's order, as rel_bias_rows reads it. A Q read by
+// one attention alone takes its scale in, which spares ttnn's rescaling of the whole mask (metalium_heads_gain).
 class QkvrRowsLowering final : public FusionLoweringBase {
 public:
-    using Site = ggml_metalium_qkvr_site;
+    struct Site : ggml_metalium_qkvr_site {
+        float gain = 0.0f;   // the attention's scale, 0 for none
+    };
 
     std::string_view name() const override { return "qkvr_rows"; }
     std::optional<FusionCandidate> matchFusion(ggml_tensor * node, const FusionFacts & facts,
@@ -3443,17 +3446,45 @@ private:
             !ggml_metalium_qkvr_rows_admits(g_qkvr_rows_switch, *facts.admission, nullptr)) {
             return std::nullopt;
         }
-        if (node->op == GGML_OP_RMS_NORM) {
-            return HeadClipLowering::kv_writes_only(node, facts) ? ggml_metalium_match_qkvr_norm(node) : std::nullopt;
-        }
         const auto uses = [&](const ggml_tensor * t) { return facts.readers(t); };
-        std::optional<Site> site = ggml_metalium_match_qkvr_clip(node, uses);
+        std::optional<ggml_metalium_qkvr_site> site;
+        if (node->op == GGML_OP_MUL) {
+            site = ggml_metalium_match_qkvr_clip(node, uses);
+        } else if (HeadClipLowering::kv_writes_only(node, facts)) {
+            site = ggml_metalium_match_qkvr_norm(node);
+        }
         // a clip whose one reader multiplies it by tau is that reader's
-        const std::vector<ggml_tensor *> * readers = site && site->tau == nullptr ? facts.readers_of(node) : nullptr;
-        if (readers != nullptr && readers->size() == 1 && ggml_metalium_match_qkvr_clip(readers->front(), uses).has_value()) {
+        const std::vector<ggml_tensor *> * readers = site && !site->norm && site->tau == nullptr ? facts.readers_of(node) : nullptr;
+        if (!site || (readers != nullptr && readers->size() == 1 && ggml_metalium_match_qkvr_clip(readers->front(), uses).has_value())) {
             return std::nullopt;
         }
-        return site;
+        return Site{ std::move(*site), attention_scale(node, facts) };
+    }
+
+    // The scale of the one attention that alone reads q through its head permute, under a mask per head and sinks (the prefill
+    // SDPA's route, which takes any scale); 0 where anything else may read q or the attention needs its own scale.
+    static float attention_scale(const ggml_tensor * q, const FusionFacts & facts) {
+        const auto reader = [&](const ggml_tensor * t) -> const ggml_tensor * {
+            const std::vector<ggml_tensor *> * all = facts.readers_of(t);
+            return all != nullptr && all->size() == 1 && facts.is_private(t) ? all->front() : nullptr;
+        };
+        const ggml_tensor * permute = reader(q);
+        if (permute != nullptr && permute->op == GGML_OP_VIEW && ggml_metalium_attn_heads_holder(permute) == q) {
+            permute = reader(permute);
+        }
+        if (permute == nullptr || permute->op != GGML_OP_PERMUTE || ggml_metalium_attn_heads_holder(permute->src[0]) != q ||
+            ggml_get_op_params_i32(permute, 0) != 0 || ggml_get_op_params_i32(permute, 1) != 2 ||
+            ggml_get_op_params_i32(permute, 2) != 1 || ggml_get_op_params_i32(permute, 3) != 3) {
+            return 0.0f;
+        }
+        const ggml_tensor * fa = reader(permute);
+        if (fa == nullptr || fa->op != GGML_OP_FLASH_ATTN_EXT || fa->src[0] != permute || fa->src[3] == nullptr ||
+            fa->src[3]->ne[2] != q->ne[1] || fa->src[4] == nullptr || fa->src[5] != nullptr || ggml_get_op_params_f32(fa, 1) != 0.0f ||
+            ggml_get_op_params_f32(fa, 2) != 0.0f) {
+            return 0.0f;
+        }
+        const float scale = ggml_get_op_params_f32(fa, 0);
+        return scale > 0.0f && std::isfinite(scale) ? scale : 0.0f;
     }
 
     static bool apply(ggml_backend_metalium_context * ctx, const Site & site) {
@@ -3470,17 +3501,18 @@ private:
         if (const char * refusal = ttggml::qkvr_rows_operand_refusal(x, scale, tau, H)) {
             GGML_ABORT("qkvr_rows: %s", refusal);
         }
-        ttnn::Tensor out = ttggml::qkvr_rows(x, scale, tau, H, site.norm, site.eps, site.threshold, 1.0f);
-        ctx->dev_ctx->admission.mark_taken(ggml_metalium_arch_path::qkvr_rows);
         auto * meta = (ggml_tensor_extra_metalium *) site.root->extra;
+        const float gain = meta->trace_anchor ? 0.0f : site.gain;   // an anchor is stored in ggml's order, for any reader
+        ttnn::Tensor out = ttggml::qkvr_rows(x, scale, tau, H, site.norm, site.eps, site.threshold, gain != 0.0f ? gain : 1.0f);
+        ctx->dev_ctx->admission.mark_taken(ggml_metalium_arch_path::qkvr_rows);
         if (D % tt::constants::TILE_WIDTH == 0) {
-            metalium_store_heads_major(meta, std::move(out));
+            metalium_store_heads_major(meta, std::move(out), gain);
         } else {
             ggml_metalium_store_tensor(meta, reshape_tt_tensor_into_ggml(out, site.root));
         }
         const auto held = [](const std::optional<ttnn::Tensor> & t) { return t ? fmt::format("{}", t->dtype()) : std::string("none"); };
-        metalium_log_once(fmt::format("qkvr_rows: one program, {} heads of {}, {}, x {} scale {} tau {}", H, D, site.norm ? "norm" : "clip",
-                                      x.dtype(), held(scale), held(tau)));
+        metalium_log_once(fmt::format("qkvr_rows: one program, {} heads of {}, {}, x {} scale {} tau {}, attention scale {}", H, D,
+                                      site.norm ? "norm" : "clip", x.dtype(), held(scale), held(tau), gain));
         return true;
     }
 };

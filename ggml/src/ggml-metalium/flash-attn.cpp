@@ -215,6 +215,14 @@ ggml_metalium_attention_signature ggml_backend_metalium_attention_signature(cons
     float params[3];
     memcpy(params, fa->op_params, sizeof(params));
     sig.scale = params[0];
+    // a query that already carries the scale (qkvr_rows): ttnn then leaves the mask as it is
+    if(!predict && dev != nullptr && q->op == GGML_OP_PERMUTE) {
+        const float gain = metalium_heads_gain(static_cast<const ggml_tensor_extra_metalium *>(ggml_metalium_attn_heads_holder(q->src[0])->extra));
+        if(gain != 0.0f) {
+            GGML_ASSERT(gain == sig.scale);
+            sig.scale = 1.0f;
+        }
+    }
     sig.max_bias = params[1];
     sig.logit_softcap = params[2];
     sig.prec = ggml_flash_attn_ext_get_prec(fa);
@@ -493,6 +501,7 @@ bool metalium_graph_lacks_sink_layout(const ggml_cgraph * cgraph, ttnn::IDevice 
         const bool one_token = attention && node->src[0]->ne[1] == 1;
         const bool has_layout = one_token ? (meta->attention_sink_decode != nullptr || meta->attention_sink_prefill != nullptr)
                                           : meta->attention_sink_prefill != nullptr;
+        // the node's own scale: a graph whose query carries it (qkvr_rows) holds its sinks at 1 and is never captured
         const float scale = attention ? ggml_get_op_params_f32(node, 0) : 1.0f;
         if(meta->f32_vector_shadow.empty() || !has_layout || meta->attention_sink_scale != scale) {
             return true;

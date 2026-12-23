@@ -256,6 +256,8 @@ struct ggml_tensor_extra_metalium {
     bool output_rows_unwritten = false;
     // ROPE or qkvr_rows result held head-major [1, H, T, D]; any read but PERMUTE(0, 2, 1, 3) and the paired KV writer's converts it into `tensor`.
     std::shared_ptr<ttnn::Tensor> heads_major;
+    // The attention scale heads_major is multiplied by (metalium_heads_gain), 0 without one.
+    float heads_gain = 0.0f;
     std::shared_ptr<ttnn::Tensor> streams_rows;
     uint32_t streams_hc = 0;
 
@@ -1338,8 +1340,14 @@ bool ggml_metalium_can_narrow_dram_interleaved(
         uint32_t length);
 std::shared_ptr<ttnn::Tensor> metalium_row_held_rows(const ggml_tensor * tensor);
 void metalium_heads_major_materialize(ggml_tensor_extra_metalium * meta);
-// Stores a result [1, H, T, D] head-major alone; for a trace anchor in ggml's order.
-void metalium_store_heads_major(ggml_tensor_extra_metalium * meta, ttnn::Tensor heads);
+// Stores a result [1, H, T, D] head-major alone; for a trace anchor in ggml's order, which takes no gain.
+void metalium_store_heads_major(ggml_tensor_extra_metalium * meta, ttnn::Tensor heads, float gain = 0.0f);
+// The attention scale a query held head-major already carries (qkvr_rows), or 0. Its one reader, the attention, then runs with a
+// scale of 1; anything else must not read it.
+inline float metalium_heads_gain(const ggml_tensor_extra_metalium * meta)
+{
+    return meta != nullptr && meta->heads_major != nullptr ? meta->heads_gain : 0.0f;
+}
 std::shared_ptr<ttnn::Tensor> realize_ggml_view_impl(const ggml_tensor* tensor);
 const ggml_tensor * metalium_persistent_leaf(const ggml_tensor * tensor);
 void ggml_metalium_rs_write_rows(ggml_tensor_extra_metalium * store, const ggml_metalium_rs_row_plan & plan,
