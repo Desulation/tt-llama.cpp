@@ -28,7 +28,8 @@ constexpr uint32_t q_heads = 24, kv_heads = 8, head_dim = 128, features = 16, ma
 constexpr uint32_t max_group = 16;      // the parts' rows of a group fill two tile rows
 constexpr uint32_t batch_blocks = 2;    // blocks of 32 cells a compute step takes
 constexpr uint32_t batches = 3;         // of them held at once
-constexpr uint32_t window_blocks = 16;  // blocks whose distances and masks are read at once
+constexpr uint32_t window_blocks = 4;   // blocks whose distances and masks are read at once, a window for each K/V head held
+constexpr uint32_t max_rects = 3;       // rows of cores a group lies on
 
 struct cb_t {
     uint32_t index;
@@ -56,11 +57,12 @@ std::vector<cb_t> circular_buffers(const attn_step_inputs& in) {
         {8, 4, gate, gate_tile, true},                  // the group's gate rows
         {9, 2, f32, f32_tile, true},                    // the parts' maxima, column 4 p + row for part p; the sink's in column 3
         {10, 10, f32, f32_tile, false},                 // the parts: rows 4 p .. 4 p + 2 of 4 V tiles and a sum tile
-        // reader: a window of distances and masks, two w tiles a block, the 64 B around each q and r face row
-        {11, 1, bf16, window_blocks * 256 + batch_blocks * 2 * w_tile + 27 * 64 + 64, false},
+        // reader: the windows of distances and masks, two w tiles a block, the 64 B around each q and r face row
+        {11, 1, bf16, kv_heads * window_blocks * 256 + batch_blocks * 2 * w_tile + 27 * 64 + 64, false},
         // writer: the parts' maxima, the gate rows, the sink logits, an output tile
         {12, 1, bf16, (max_group * 16 + 24 * 64 + 2 * 64 + 64) + gate_tile, false},
         {13, 1, bf16, 64, false},                       // pushed once the core's part is complete
+        {14, batches, tt::DataFormat::UInt32, 64, false},   // reader to writer: a batch's blocks
         {16, batch_blocks, f32, f32_tile, true},        // scores
         {17, 1, f32, f32_tile, true},                   // the running maximum
         {18, 1, f32, f32_tile, true},                   // e^(old maximum - new)
@@ -171,11 +173,11 @@ namespace {
 uint32_t address(const Tensor& t) { return static_cast<uint32_t>(t.buffer()->address()); }
 
 std::vector<uint32_t> reader_args(const operation_attributes_t& a, const tensor_args_t& t) {
-    return {address(t.q), address(t.r), address(t.w), address(t.ids), address(t.mask), address(t.k), address(t.v),
+    return {address(t.q), address(t.r), address(t.w), address(t.ids), address(t.mask), address(t.k),
             static_cast<uint32_t>(t.w.logical_shape()[-2]), a.n_kv / tile_side, static_cast<uint32_t>(t.k.logical_shape()[-2]) / tile_side};
 }
 
-std::vector<uint32_t> writer_args(const tensor_args_t& t, const Tensor& output) { return {address(t.t), address(t.gate), address(output)}; }
+std::vector<uint32_t> writer_args(const tensor_args_t& t, const Tensor& output) { return {address(t.t), address(t.gate), address(output), address(t.v)}; }
 
 std::vector<uint32_t> compute_args(const operation_attributes_t& a) { return {std::bit_cast<uint32_t>(a.scale)}; }
 
@@ -197,26 +199,33 @@ AttnStepProgramFactory::cached_program_t AttnStepProgramFactory::create(
             unpack_to_dest[cb.index] = UnpackToDestMode::UnpackToDestFp32;
         }
     }
-    const uint32_t parts_sem = CreateSemaphore(program, all_cores, 0);
+    const uint32_t parts_sem = CreateSemaphore(program, all_cores, 0), q_sem = CreateSemaphore(program, all_cores, 0);
+    const uint32_t free_sem = CreateSemaphore(program, all_cores, 0), meta_sem = CreateSemaphore(program, all_cores, 0);
+    for (uint32_t g = 1; g < kv_heads; ++g) {   // meta_sem + g
+        const uint32_t id = CreateSemaphore(program, all_cores, 0);
+        TT_FATAL(id == meta_sem + g, "attn_step: semaphore {} after {}", id, meta_sem);
+    }
 
     std::vector<uint32_t> reader_accessors;
-    for (const Tensor * x : {&t.q, &t.r, &t.w, &t.ids, &t.mask, &t.k, &t.v}) {
-        TensorAccessorArgs(*x->buffer()).append_to(reader_accessors);
+    for (const Tensor * x : {&t.q, &t.r, &t.w, &t.ids, &t.mask, &t.k}) {
+        // the distances' ROW_MAJOR page grows with n_kv: its size stays out of the kernel
+        (x == &t.ids ? RuntimePageSizeAccessorArgs(*x->buffer()) : TensorAccessorArgs(*x->buffer())).append_to(reader_accessors);
     }
     std::vector<uint32_t> writer_accessors;
-    for (const Tensor * x : {&t.t, &t.gate, static_cast<const Tensor *>(&output)}) {
+    for (const Tensor * x : {&t.t, &t.gate, static_cast<const Tensor *>(&output), &t.v}) {
         TensorAccessorArgs(*x->buffer()).append_to(writer_accessors);
     }
     const auto elem = [](const Tensor& x) { return x.dtype() == DataType::FLOAT32 ? 4u : 2u; };
 
     KernelHandle reader = CreateMetaliumKernel(program, "attn_step_reader", all_cores, DataMovementConfig{
         .processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default, .compile_args = reader_accessors,
-        .named_compile_args = {{"group", group}, {"batch", batch_blocks}, {"batches", batches}, {"window", window_blocks},
+        .named_compile_args = {{"group", group}, {"groups", kv_heads}, {"batch", batch_blocks}, {"batches", batches}, {"window", window_blocks},
                                {"q_elem", elem(t.q)}, {"r_elem", elem(t.r)}, {"w_elem", elem(t.w)}, {"mask_elem", elem(t.mask)},
-                               {"ids_tiles", t.ids.layout() == Layout::TILE ? 1u : 0u}}});
+                               {"ids_tiles", t.ids.layout() == Layout::TILE ? 1u : 0u},
+                               {"q_sem", q_sem}, {"meta_sem", meta_sem}, {"free_sem", free_sem}}});
     KernelHandle writer = CreateMetaliumKernel(program, "attn_step_writer", all_cores, DataMovementConfig{
         .processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default, .compile_args = writer_accessors,
-        .named_compile_args = {{"group", group}, {"max_group", max_group}, {"t_elem", elem(t.t)}, {"gate_elem", elem(t.gate)},
+        .named_compile_args = {{"group", group}, {"max_group", max_group}, {"batch", batch_blocks}, {"batches", batches}, {"t_elem", elem(t.t)}, {"gate_elem", elem(t.gate)},
                                {"parts_sem", parts_sem}}});
     KernelHandle compute = CreateMetaliumKernel(program, "attn_step_compute", all_cores, ComputeConfig{
         .math_fidelity = MathFidelity::HiFi4, .fp32_dest_acc_en = true, .dst_full_sync_en = true, .unpack_to_dest_mode = unpack_to_dest,
@@ -225,10 +234,30 @@ AttnStepProgramFactory::cached_program_t AttnStepProgramFactory::create(
     SetCommonRuntimeArgs(program, reader, reader_args(a, t));
     SetCommonRuntimeArgs(program, writer, writer_args(t, output));
     SetCommonRuntimeArgs(program, compute, compute_args(a));
+    std::vector<CoreCoord> noc;
+    for (const CoreCoord& core : cores) {
+        noc.push_back(device->worker_core_from_logical_core(core));
+    }
     for (uint32_t c = 0; c < n; ++c) {
         const uint32_t g = c / group, member = c % group;
-        const CoreCoord merger = device->worker_core_from_logical_core(cores[g * group]);
-        SetRuntimeArgs(program, reader, cores[c], std::vector<uint32_t>{g, member});
+        const CoreCoord merger = noc[g * group];
+        std::vector<uint32_t> r{g, member};
+        // the group's cores as rectangles, one a row of the grid (at most three), for its member 0
+        for (uint32_t from = g * group; from < (g + 1) * group;) {
+            uint32_t to = from + 1;
+            while (to < (g + 1) * group && cores[to].y == cores[from].y) {
+                ++to;
+            }
+            r.insert(r.end(), {static_cast<uint32_t>(noc[from].x), static_cast<uint32_t>(noc[from].y), static_cast<uint32_t>(noc[to - 1].x),
+                               static_cast<uint32_t>(noc[to - 1].y), to - from - (from == g * group ? 1 : 0)});
+            from = to;
+        }
+        TT_FATAL(r.size() <= 2 + max_rects * 5, "attn_step: a group over more than {} rows of cores", max_rects);
+        r.resize(2 + max_rects * 5, 0);
+        for (uint32_t p = 0; p < kv_heads; ++p) {
+            r.insert(r.end(), {static_cast<uint32_t>(noc[p * group + member].x), static_cast<uint32_t>(noc[p * group + member].y)});
+        }
+        SetRuntimeArgs(program, reader, cores[c], r);
         SetRuntimeArgs(program, writer, cores[c], std::vector<uint32_t>{g, member, static_cast<uint32_t>(merger.x), static_cast<uint32_t>(merger.y)});
         SetRuntimeArgs(program, compute, cores[c], std::vector<uint32_t>{member});
     }

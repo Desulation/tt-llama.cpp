@@ -217,7 +217,7 @@ void merge() {
         matmul_block(cb_weights, cb_parts, i, i * acc_tiles, 0, 0, acc_tiles, 1, rows);
     }
     recip_tile_init();
-    recip_tile(dims);
+    recip_tile(dims, VectorMode::R);
     sfpu_mul_bcast_col_init();
     for (uint32_t d = 0; d < dims; ++d) {
         sfpu_mul_bcast_col(d, dims);
@@ -225,7 +225,7 @@ void merge() {
     for (uint32_t d = 0; d < dims; ++d) {
         copy_from(cb_gate, d, acc_tiles);
         sigmoid_tile_init();
-        sigmoid_tile(acc_tiles);
+        sigmoid_tile<VectorMode::R, false, DST_ACCUM_MODE, 2>(acc_tiles);   // rows 0 .. 3
         mul_binary_tile_init();
         mul_binary_tile(d, acc_tiles, d);
     }

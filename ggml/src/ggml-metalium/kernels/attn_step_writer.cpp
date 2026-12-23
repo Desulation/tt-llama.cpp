@@ -4,11 +4,12 @@
 
 #include <cstdint>
 
-// Writer of the attn_step program (attn_step.cpp) for core `member` of K/V head g's group. Its part (a maximum, a sum and a weighted V for
+// Writer of the attn_step program (attn_step.cpp) for core `member` of K/V head g's group. It reads V of the blocks the reader names
+// (cb_work: the blocks, their first pages; 0 ends), the last `batches` batches in flight. The core's part (a maximum, a sum and a weighted V for
 // each of 3 heads) goes to the group's member 0: the maxima to a table, the values to rows 4 member .. 4 member + 2 of the parts' two tile rows.
 // Member 0 meanwhile puts the sink (score t, sum 1, V 0) in the free row 3, passes the gate rows on and clears the output pages; then it
 // waits for all parts, hands them to the compute kernel in member order and writes the three heads as row 0 of pages 4 h .. 4 h + 3.
-// Named compile args: group, max_group, t_elem, gate_elem (bytes a value), parts_sem. Compile args: the accessors of t, the gate and the output.
+// Named compile args: group, max_group, batch, batches, t_elem, gate_elem (bytes a value), parts_sem. Compile args: the accessors of t, the gate, the output and V.
 // Common runtime args: their addresses. Runtime args: g, member, member 0's coordinates.
 
 namespace {
@@ -35,20 +36,25 @@ void zero(uint32_t dst, uint32_t bytes) {
 void kernel_main() {
     constexpr uint32_t group = get_named_compile_time_arg_val("group");
     constexpr uint32_t max_group = get_named_compile_time_arg_val("max_group");
+    constexpr uint32_t batch = get_named_compile_time_arg_val("batch");
+    constexpr uint32_t batches = get_named_compile_time_arg_val("batches");
     constexpr uint32_t t_elem = get_named_compile_time_arg_val("t_elem");
     constexpr uint32_t gate_elem = get_named_compile_time_arg_val("gate_elem");
     constexpr uint32_t gate_tile = 1024 * gate_elem, gate_row = 16 * gate_elem;
     constexpr auto t_args = TensorAccessorArgs<0>();
     constexpr auto gate_args = TensorAccessorArgs<t_args.next_compile_time_args_offset()>();
     constexpr auto out_args = TensorAccessorArgs<gate_args.next_compile_time_args_offset()>();
+    constexpr auto v_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
     const auto t = TensorAccessor(t_args, get_common_arg_val<uint32_t>(0), 1024 * t_elem);
     const auto gate = TensorAccessor(gate_args, get_common_arg_val<uint32_t>(1), gate_tile);
     const auto out = TensorAccessor(out_args, get_common_arg_val<uint32_t>(2), gate_tile);
+    constexpr uint32_t v_tile = 2048;   // BFLOAT16
+    const auto v = TensorAccessor(v_args, get_common_arg_val<uint32_t>(3), v_tile);
     const uint32_t g = get_arg_val<uint32_t>(0), member = get_arg_val<uint32_t>(1);
     const uint32_t to_x = get_arg_val<uint32_t>(2), to_y = get_arg_val<uint32_t>(3);
     const uint32_t sem = get_semaphore(get_named_compile_time_arg_val("parts_sem"));
 
-    constexpr uint32_t cb_gate = 8, cb_maxima = 9, cb_parts = 10, cb_scratch = 12, cb_done = 13, cb_max = 17, cb_acc = 20, cb_out = 22;
+    constexpr uint32_t cb_v = 2, cb_work = 14, cb_gate = 8, cb_maxima = 9, cb_parts = 10, cb_scratch = 12, cb_done = 13, cb_max = 17, cb_acc = 20, cb_out = 22;
     constexpr uint32_t rows = max_group / 8, acc_tiles = 5;
     const uint32_t table_l1 = (get_write_ptr(cb_scratch) + line - 1) & ~(line - 1);   // the parts' maxima, 16 B each; one address on all cores
     const uint32_t gate_l1 = table_l1 + max_group * 16, t_l1 = gate_l1 + 24 * line, page_l1 = t_l1 + 2 * line;
@@ -106,6 +112,41 @@ void kernel_main() {
             noc_async_write_page(12 * g + i, out, page_l1);
         }
     }
+
+    reset_noc_trid_barrier_counter();
+    const uint32_t v_l1 = get_write_ptr(cb_v);
+    uint32_t slot = 0, in_flight = 0;   // the next batch's place in cb_v, the batches read into those before it
+    auto finish_oldest = [&]() {
+        noc_async_read_barrier_with_trid((slot + batches - in_flight) % batches + 1);
+        cb_push_back(cb_v, 4 * batch);
+        --in_flight;
+    };
+    while (true) {
+        cb_wait_front(cb_work, 1);
+        invalidate_l1_cache();
+        volatile tt_l1_ptr uint32_t* work = words(get_read_ptr(cb_work));
+        const uint32_t n = work[0];
+        if (n == 0) {
+            break;
+        }
+        cb_reserve_back(cb_v, 4 * batch * (in_flight + 1));
+        noc_async_read_set_trid(slot + 1);
+        for (uint32_t i = 0; i < n; ++i) {
+            for (uint32_t d = 0; d < 4; ++d) {
+                noc_async_read_page(work[1 + i] + d, v, v_l1 + (slot * 4 * batch + i * 4 + d) * v_tile);
+            }
+        }
+        cb_pop_front(cb_work, 1);
+        slot = (slot + 1) % batches;
+        if (++in_flight == batches) {
+            finish_oldest();
+        }
+    }
+    cb_pop_front(cb_work, 1);
+    while (in_flight > 0) {
+        finish_oldest();
+    }
+    noc_async_read_set_trid(0);
 
     cb_wait_front(cb_done, 1);
     invalidate_l1_cache();
