@@ -4246,6 +4246,7 @@ private:
             !ggml_metalium_attn_inputs_write_waits(k->op.store, cpy_v, cpy_k, node, readers_of, order)) {
             return std::nullopt;
         }
+        site->clip_k.placed = HeadClipLowering::kv_writes_only(site->clip_k.root, facts);
         return Match{ std::move(*site), std::move(*k), std::move(*v) };
     }
 

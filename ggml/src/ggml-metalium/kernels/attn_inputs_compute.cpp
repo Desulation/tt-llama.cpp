@@ -84,7 +84,8 @@ sfpi_inline void ai_times(int o, vFloat f) {
     sfpi::dst_reg[o + 9] = sfpi::dst_reg[o + 9] * f;
 }
 
-// Tiles 0 .. 2 the saved tokens, the oldest first, 3 the token, 4 .. 7 the taps of lag 0 .. 3; the result in tile 4
+// Tiles 0 .. 2 the saved tokens, the oldest first, 3 the token, 4 .. 7 the taps of lag 0 .. 3; the result in tile 4. The token is then rounded to
+// BFLOAT16 as it is saved, ties to even: the packer and SFPSTOCHRND round them up.
 template <bool DYN>
 inline void ai_conv(const uint32_t * dyn, uint32_t scale) {
     for (int face = 0; face < 2; ++face) {
@@ -103,6 +104,9 @@ inline void ai_conv(const uint32_t * dyn, uint32_t scale) {
             const vFloat x = sfpi::dst_reg[3 * 32 + o];
             y = y + x;
             sfpi::dst_reg[4 * 32 + o] = y * ai_float(scale);
+            sfpi::vUInt bits = sfpi::as<sfpi::vUInt>(x);
+            bits = bits + ((bits >> 16) & 1) + 0x7FFF;
+            sfpi::dst_reg[3 * 32 + o] = sfpi::as<vFloat>((bits >> 16) << 16);
         }
     }
 }

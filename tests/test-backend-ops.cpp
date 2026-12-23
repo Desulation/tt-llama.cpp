@@ -8888,13 +8888,19 @@ struct test_attn_inputs : public test_case {
 
     std::vector<ggml_tensor *> fusion_test_nodes() override { return outs; }
 
-    // today's steps measured up to 1.15e-5 on Blackhole (Q and R times tau, which rounds twice), 1e-5 else
-    double max_nmse_err() override { return 1.5e-5; }
+    // a stored value's rounding is about 3e-6, today's K and V round twice; tau near 1 rounded to BFLOAT16 adds up to 1.5e-5 to Q and R, and the
+    // op chain of two tokens rounds them more often (1.25e-5)
+    double max_nmse_err() override { return whole || form == 2 ? 2.5e-5 : 1e-5; }
 
-    // the store and every cache row that is not written have to be equal bit for bit
+    // the store, which the device rounds to BFLOAT16 (nearest even), and every cache row that is not written have to be equal bit for bit
     double err(const float * a, const float * b, size_t n) override {
         if (n == (size_t) WIDTH) {
-            return memcmp(a, b, n*sizeof(float)) == 0 ? 0.0 : 1.0;
+            return std::equal(a, a + n, b, [](float x, float want) {
+                uint32_t bits;
+                memcpy(&bits, &want, sizeof(bits));
+                bits = (bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000;
+                return memcmp(&x, &bits, sizeof(bits)) == 0;
+            }) ? 0.0 : 1.0;
         }
         const auto zero = [](float v) { return v == 0.0f; };
         const auto close = [&](const float * x, const float * want, size_t count) {
@@ -8921,7 +8927,7 @@ struct test_attn_inputs : public test_case {
         GGML_ASSERT(buf_store);
     }
 
-    // every value is exact in BFLOAT16
+    // every value is exact in BFLOAT16, but for the raw products from integers
     void initialize_tensors(ggml_context * ctx) override {
         const auto uniform = [] { return (rand() % 256 - 128)/128.0f; };
         // a head's size, which sets its norm
@@ -8963,7 +8969,8 @@ struct test_attn_inputs : public test_case {
                 } else if (t->type == GGML_TYPE_I32) {
                     std::vector<int32_t> ids(n);
                     for (int64_t i = 0; i < n; ++i) {
-                        ids[i] = name == "gather" ? 0 : name == "distance" ? int32_t(std::min(std::abs(pos_k - i % capacity), P)) : int32_t(512*v[i]);
+                        ids[i] = name == "gather" ? 0 : name == "distance" ? int32_t(std::min(std::abs(pos_k - i % capacity), P))
+                               : int32_t(512*v[i]) + (v[i] == 0.0f || name == "dyn" || name == "tau" ? 0 : rand() % 2);
                     }
                     ggml_backend_tensor_set(t, ids.data(), 0, ggml_nbytes(t));
                 } else if (t->type == GGML_TYPE_F16) {
