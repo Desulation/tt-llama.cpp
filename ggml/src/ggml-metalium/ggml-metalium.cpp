@@ -1868,7 +1868,117 @@ bool metalium_gguf_collector_share(const ttnn::IDevice * device) {
     return ggml_metalium_gguf_collector_share_admits(g_gguf_collector_share, metalium_device_admission(device), &reason);
 }
 
+// GGML_METALIUM_EXPERTS_FILE: expert stacks as device tiles in place of the model's (experts-file.hpp).
+static const ggml_metalium_experts_file * metalium_experts_file() {
+    static const std::unique_ptr<ggml_metalium_experts_file> file = [] {
+        const char * path = ggml_metalium_env_string("GGML_METALIUM_EXPERTS_FILE");
+        std::unique_ptr<ggml_metalium_experts_file> opened;
+        if (path != nullptr && *path != '\0') {
+            std::string error;
+            opened = ggml_metalium_experts_file::open(path, error);
+            if (opened == nullptr) {
+                GGML_ABORT("metalium: %s", error.c_str());
+            }
+        }
+        return opened;
+    }();
+    return file.get();
+}
+
+const ggml_metalium_experts_stack * metalium_file_stack(const ggml_tensor * tensor) {
+    const ggml_metalium_experts_file * file = metalium_experts_file();
+    if (file == nullptr || tensor == nullptr) {
+        return nullptr;
+    }
+    while (tensor->view_src != nullptr) {
+        tensor = tensor->view_src;
+    }
+    return tensor->op == GGML_OP_NONE && tensor->ne[2] > 1 ? file->find(tensor->name) : nullptr;
+}
+
+static std::mutex g_file_stacks_mutex;
+static std::unordered_set<std::string> g_file_stacks_uploaded;                   // by name
+static std::unordered_map<std::string, std::string> g_scaled_stacks_refused;   // by name: why the layer has no fused step
+
+void metalium_file_stack_uploaded(const ggml_metalium_experts_stack & stack) {
+    std::lock_guard<std::mutex> lock(g_file_stacks_mutex);
+    g_file_stacks_uploaded.insert(stack.name);
+}
+
+void metalium_file_stack_check(const ggml_tensor * tensor, const ggml_metalium_experts_stack & stack, const void * data, size_t size) {
+    if (const auto refusal = metalium_experts_file()->refusal(stack, tensor->ne, data, size)) {
+        GGML_ABORT("metalium: %s", refusal->c_str());
+    }
+}
+
+void metalium_file_report() {
+    static std::atomic<bool> reported{false};
+    const ggml_metalium_experts_file * file = metalium_experts_file();
+    if (file == nullptr || reported.exchange(true)) {
+        return;
+    }
+    std::set<int> scaled;
+    for (const auto & stack : file->stacks()) {
+        if (stack.scales != nullptr) {
+            scaled.insert(std::atoi(stack.name.c_str() + 4));   // blk.N
+        }
+    }
+    std::string layers;
+    for (auto first = scaled.begin(); first != scaled.end();) {
+        auto last = first;
+        for (auto next = std::next(last); next != scaled.end() && *next == *last + 1; ++next) {
+            last = next;
+        }
+        layers += fmt::format("{}{}", layers.empty() ? "" : ", ", *first);
+        if (last != first) {
+            layers += fmt::format("-{}", *last);
+        }
+        first = std::next(last);
+    }
+    std::lock_guard<std::mutex> lock(g_file_stacks_mutex);
+    metalium_log(GGML_LOG_LEVEL_INFO, "Metalium: experts file {} ({}): {} of {} stacks on the card, {}", file->path(), file->source(),
+        g_file_stacks_uploaded.size(), file->stacks().size(), layers.empty() ? "no scale factors" : "layers " + layers + " with scale factors");
+    for (const auto & stack : file->stacks()) {
+        if (g_file_stacks_uploaded.count(stack.name) == 0) {
+            GGML_ABORT("metalium: %s of the experts file %s is not on the card (%zu of %zu stacks are): the model has no such stack, or keeps it on the CPU (-ngl)",
+                       stack.name.c_str(), file->path().c_str(), g_file_stacks_uploaded.size(), file->stacks().size());
+        }
+    }
+}
+
+void metalium_scaled_stack_abort(const ggml_tensor * stack, const char * why) {
+    const ggml_metalium_experts_stack * held = metalium_file_stack(stack);
+    GGML_ABORT("metalium: '%s' from %s has scale factors that only the fused expert step applies: %s",
+               held != nullptr ? held->name.c_str() : stack->name, metalium_experts_file()->path().c_str(), why);
+}
+
+void metalium_scaled_stack_refused(const ggml_tensor * stack, const char * why) {
+    const ggml_metalium_experts_stack * held = metalium_file_stack(stack);
+    if (held != nullptr && held->scales != nullptr) {
+        std::lock_guard<std::mutex> lock(g_file_stacks_mutex);
+        g_scaled_stacks_refused[held->name] = why;
+    }
+}
+
+void metalium_scaled_stack_guard(const ggml_tensor * tensor, const char * reader) {
+    const ggml_metalium_experts_stack * held = metalium_file_stack(tensor);
+    if (held == nullptr || held->scales == nullptr) {
+        return;
+    }
+    std::string why = "no fused step for this graph";
+    {
+        std::lock_guard<std::mutex> lock(g_file_stacks_mutex);
+        if (const auto known = g_scaled_stacks_refused.find(held->name); known != g_scaled_stacks_refused.end()) {
+            why = known->second;
+        }
+    }
+    metalium_scaled_stack_abort(tensor, fmt::format("{} ({})", why, reader).c_str());
+}
+
 std::optional<ggml_type> metalium_tensor_gguf_records(const ggml_tensor * tensor, bool blackhole) {
+    if (metalium_file_stack(tensor) != nullptr) {
+        return std::nullopt;   // held as the experts file's tiles
+    }
     // the type rule's types: some for expert stacks only (ggml_metalium_gguf_rule_stack); an override names them all
     const std::optional<ggml_type> records = metalium_gguf_records(tensor->type, blackhole);
     if (records && (metalium_storage_override(tensor->type).named || ggml_metalium_gguf_rule_stack(tensor->type, tensor->ne[2]))) {
@@ -2026,6 +2136,9 @@ ggml_metalium_store metalium_block_float_store(ggml_type type, bool dense_beside
 static const bool g_moe_compute_experts_bf4 = ggml_metalium_env_flag("GGML_METALIUM_MOE_COMPUTE_EXPERTS_BF4", true);
 bool metalium_expert_stack_bf4(const ggml_tensor * tensor) {
     const ggml_tensor * storage = tensor->view_src != nullptr ? tensor->view_src : tensor;
+    if (metalium_file_stack(tensor) != nullptr) {
+        return true;
+    }
     if (storage->type != GGML_TYPE_Q6_K) {
         return false;
     }
@@ -4148,6 +4261,9 @@ static void ggml_backend_metalium_mul_mat(ggml_backend_metalium_context * ctx, s
         const bool stacked = src0_meta != nullptr && src0_meta->is_expert_stack() &&
             (int64_t) src0_meta->expert_stack->logical_shape()[-2] == src0->ne[0] &&
             (int64_t) src0_meta->expert_stack->logical_shape()[-1] == src0->ne[1];
+        if(stacked) {
+            metalium_scaled_stack_guard(src0, "a matrix product reads it");
+        }
         auto ap = stacked ? src0_meta->expert_stack : realize_ggml_view(src0);
         auto &a = *ap;
 
@@ -13407,6 +13523,7 @@ static void metalium_row_bucket_sweep(ggml_backend_t backend, ggml_cgraph * cgra
 }
 
 static enum ggml_status ggml_backend_metalium_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
+    metalium_file_report();
     ggml_backend_metalium_context * ctx = (ggml_backend_metalium_context *)backend->context;
     if(metalium_trace_compute_batch::split * member = ctx->runtime->compute_batch.member_of(cgraph);
        member != nullptr && !member->sweep.empty() && !ctx->runtime->bucket_warmup_done) {
@@ -14419,6 +14536,9 @@ static enum ggml_status ggml_backend_metalium_graph_compute_pass(ggml_backend_t 
                     continue;
                 }
                 if(!trace.recover_eager_oom(e, pass_graph, node, i, round)) {
+                    if(const auto * scaled = dynamic_cast<const metalium_scaled_stack_error *>(&e)) {
+                        metalium_scaled_stack_abort(scaled->stack, e.what());
+                    }
                     throw;
                 }
                 round++;
@@ -14678,7 +14798,8 @@ static const char * metalium_mul_mat_id_launch_refusal(ggml_backend_metalium_dev
     const uint32_t fold = held.fold;
     const uint32_t k_tiles = static_cast<uint32_t>(held.k / tt::constants::TILE_WIDTH) / fold;
     const uint32_t n_tiles = static_cast<uint32_t>(held.n / tt::constants::TILE_WIDTH) * fold;
-    const tt::tt_metal::DataType stack_dtype = ggml2tt_type(as->type, ctx->device->arch());
+    const tt::tt_metal::DataType stack_dtype = metalium_file_stack(as) != nullptr ? tt::tt_metal::DataType::BFLOAT4_B
+                                                                                 : ggml2tt_type(as->type, ctx->device->arch());
     const uint32_t stack_tile_bytes = static_cast<uint32_t>(tt::tt_metal::tile_size(stack_dtype));
     ggml_metalium_sparse_matmul_grid_refusal grid_refusal = ggml_metalium_sparse_matmul_grid_refusal::none;
     const auto plan = ggml_metalium_sparse_matmul_grid_policy(

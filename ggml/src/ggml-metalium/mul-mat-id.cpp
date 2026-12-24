@@ -1242,6 +1242,7 @@ void ggml_backend_metalium_mul_mat_id(ggml_backend_metalium_context * ctx, struc
     GGML_METALIUM_OP_SANITY_CHECK(dst);
     GGML_METALIUM_OP_SRC0_SANITY_CHECK(dst);
     GGML_METALIUM_OP_SRC1_SANITY_CHECK(dst);
+    metalium_scaled_stack_guard(dst->src[0], "MUL_MAT_ID reads it");
     // supports_op admitted the node (the switches resolved there): its predicate here marks mul_mat_id_sparse, and the K fold only where
     // the fold's verdict admits it (a refused fold holds the expert two tiles wide)
     ggml_metalium_admits_mul_mat_id(true, metalium_mul_mat_id_fold_refusal(ctx->dev_ctx->admission) == nullptr,

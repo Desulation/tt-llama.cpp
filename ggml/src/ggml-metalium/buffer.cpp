@@ -727,6 +727,18 @@ static ttnn::Tensor metalium_upload_packed_quantized(ttnn::MeshDevice * device, 
     return metalium_hosts_to_device(device, hosts, shard_dim);
 }
 
+// An expert stack from the experts file, whose tiles are the device tensor's own bytes.
+static ttnn::Tensor metalium_upload_file_stack(ttnn::MeshDevice * device, const ggml_metalium_experts_stack & stack)
+{
+    using namespace tt::tt_metal;
+    const TensorSpec spec(ttnn::Shape({1, (uint32_t) stack.experts, (uint32_t) stack.k, (uint32_t) stack.n}),
+                          TensorLayout(DataType::BFLOAT4_B, PageConfig(Layout::TILE), ttnn::DRAM_MEMORY_CONFIG));
+    GGML_ASSERT(spec.compute_packed_buffer_size_bytes() == stack.bytes);
+    std::vector<uint32_t> words(stack.bytes / sizeof(uint32_t));
+    std::memcpy(words.data(), stack.tiles, stack.bytes);
+    return metalium_hosts_to_device(device, {ttnn::Tensor(HostBuffer(std::move(words)), spec)}, 0);
+}
+
 // Row-folded host contract. A folded cache is stored as [1, n_rows, dim/32, 32] (TILE), decoupled from GGML's declared
 // [dim, n_rows]. Recurrent save/restore only touches WHOLE rows, so the host<->device bridge is a row-range slice plus
 // the free row-major reshape [cells, dim] <-> [cells, dim/32, 32]; the byte order is identical.
@@ -1232,6 +1244,19 @@ void ggml_backend_metalium_buffer_set_tensor_impl(ggml_backend_buffer_t buffer,
     // Part of a plain contiguous leaf: overlay the host staging copy of the whole tensor and upload the whole copy. A whole write
     // drops the copy; the next part seeds it from the device copy.
     const bool whole = offset == 0 && size == ggml_nbytes(tensor);
+    const ggml_metalium_experts_stack * file_stack = metalium_file_stack(tensor);
+    if(file_stack != nullptr) {
+        if(!whole || bufctx->device->num_devices() != 1 || !ggml_metalium_encoded_type(ggtype)) {
+            GGML_ABORT("metalium: the experts file cannot replace '%s': %s", tensor->name,
+                       !whole ? "it is uploaded in pieces" : bufctx->device->num_devices() != 1 ? "it goes to several chips" : "it is not quantized");
+        }
+        metalium_file_stack_check(tensor, *file_stack, data, size);
+#ifndef GGML_METALIUM_HAVE_MOE_COMPUTE_EXPERT_SCALES
+        if(file_stack->scales != nullptr) {
+            metalium_scaled_stack_abort(tensor, "this build's tt-metal has no scale factors in moe_compute (expert_scales)");
+        }
+#endif
+    }
     if(whole) {
         // Until a step judges it, a persistent F32 leaf keeps the bytes of a whole upload, which its device copy holds as BF16, and
         // a persistent Q8_0 / Q4_0 leaf (a KV cache's records are made from them) the bytes its block-float copy rounds.
@@ -1286,7 +1311,8 @@ void ggml_backend_metalium_buffer_set_tensor_impl(ggml_backend_buffer_t buffer,
     if(g_debug_flags.print_fit && whole && tensor->view_src == nullptr && buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
         const char * store = metalium_gguf_store(tensor, *bufctx->device, tp) ? "GGUF"
             : ggml_metalium_block_float_type(ggtype)
-                ? ggml_metalium_store_name(metalium_block_float_store(ggtype, metalium_dense_beside_expert_stacks(tensor)))
+                ? ggml_metalium_store_name(file_stack != nullptr ? file_stack->store
+                                                                 : metalium_block_float_store(ggtype, metalium_dense_beside_expert_stacks(tensor)))
             : ggml_type_name(ggtype);
         metalium_log(GGML_LOG_LEVEL_INFO, "Metalium: weight '{}' {} [{}, {}, {}] held [{}, {}, {}] {} as {}: {:.3f} MiB a chip", tensor->name,
                      ggml_type_name(ggtype), tensor->ne[0], tensor->ne[1], tensor->ne[2], held_ne[0], held_ne[1], held_ne[2],
@@ -1439,7 +1465,13 @@ void ggml_backend_metalium_buffer_set_tensor_impl(ggml_backend_buffer_t buffer,
         // A block-float store, not a trace input written in place: packed from the blocks, each chip's shard under TP.
         const tt::tt_metal::DataType store_type = ggml2tt_type_for_tensor(tensor, bufctx->device->arch());
         const bool in_place = g_metalium_trace_enabled && !g_metalium_trace_capturing && !stack_order && meta->tensor != nullptr;
-        if (!in_place && metalium_block_float_dtype(store_type) && ggml_metalium_tp_host_refusal(tp.state) == nullptr) {
+        if (file_stack != nullptr) {
+            if (!stack_order) {
+                GGML_ABORT("metalium: the experts file cannot replace '%s': the device does not hold it as an expert stack", tensor->name);
+            }
+            fused = metalium_upload_file_stack(bufctx->device.get(), *file_stack);
+            metalium_file_stack_uploaded(*file_stack);
+        } else if (!in_place && metalium_block_float_dtype(store_type) && ggml_metalium_tp_host_refusal(tp.state) == nullptr) {
             std::vector<ggml_metalium_shard_image> images;
             int32_t shard_dim = 0;
             if (tp_split) {
@@ -2002,6 +2034,7 @@ void ggml_backend_metalium_buffer_get_tensor_impl(ggml_backend_buffer_t buffer,
     // 3. Call copy_tt_tensor_to_host_pointer to convert the TT tensor to GGML tensor
     //    - copy_tt_tensor_to_host_pointer internally handles the data type conversion
     GGML_ASSERT(tensor->extra != NULL);
+    metalium_scaled_stack_guard(tensor, "it is read back to the host");
 
     // Row-folded store owns its own whole-row gather path (supports nonzero offsets / sub-ranges).
     {

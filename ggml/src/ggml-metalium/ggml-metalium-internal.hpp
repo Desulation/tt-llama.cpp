@@ -35,6 +35,7 @@
 
 #include "compiler.hpp"
 #include "compute-policy.hpp"
+#include "experts-file.hpp"
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
@@ -218,6 +219,8 @@ struct ggml_metalium_moe_compute_weights {
     std::array<std::weak_ptr<ttnn::Tensor>, 6> from;
     // the layer's stack leaves (up null for a fused gate_up stack) and the packed geometry, to give the stacks back
     std::array<const ggml_tensor *, 3> stacks{};
+    // the experts file's scale factors of the layer on the device ([1, 1, 1, 2 E]: moe_compute's expert_scales), or null
+    std::shared_ptr<ttnn::Tensor> scales;
     // the stacks' mesh placements (a tensor-parallel split holds each chip's shard), which a stack given back takes
     std::array<std::optional<tt::tt_metal::TensorTopology>, 3> topology;
     // the stacks packed from GGUF records, by the records' type; empty: from BFLOAT4_B tiles
@@ -788,6 +791,27 @@ inline bool ggml_metalium_stack_only_packed(const ggml_tensor_extra_metalium * m
 {
     return meta != nullptr && meta->moe_compute != nullptr && meta->expert_stack == nullptr && meta->gguf == nullptr;
 }
+
+// The stack that the experts file (GGML_METALIUM_EXPERTS_FILE) has for a tensor, or for the leaf it is a view of, else nullptr. The
+// file is opened at the first call; one that cannot be used ends the process.
+const ggml_metalium_experts_stack * metalium_file_stack(const ggml_tensor * tensor);
+// A model's bytes of a stack that the file covers were handed over, and the file's tiles went to the device in their place.
+void metalium_file_stack_uploaded(const ggml_metalium_experts_stack & stack);
+// Ends the process if the file does not belong to the model's tensor.
+void metalium_file_stack_check(const ggml_tensor * tensor, const ggml_metalium_experts_stack & stack, const void * data, size_t size);
+// At the first graph: one line about the file, and the end of the process if stacks of it did not go to the device.
+void metalium_file_report();
+// Only the fused expert step applies a stack's scale factors. Any other reader ends the process: it would compute with wrong values,
+// and a failed pass is not enough, as llama.cpp's warm-up ignores one.
+[[noreturn]] void metalium_scaled_stack_abort(const ggml_tensor * stack, const char * why);
+// metalium_scaled_stack_abort if `tensor` is such a stack or a view of one, with the reason its layer has no fused step.
+void metalium_scaled_stack_guard(const ggml_tensor * tensor, const char * reader);
+void metalium_scaled_stack_refused(const ggml_tensor * stack, const char * why);
+// A failure of the fused step over stacks with scale factors that it has not run yet, with the text of the exception it stands for.
+struct metalium_scaled_stack_error : std::runtime_error {
+    const ggml_tensor * stack;
+    metalium_scaled_stack_error(const ggml_tensor * stack, const char * what) : std::runtime_error(what), stack(stack) {}
+};
 
 ttnn::Tensor reshape_tt_tensor_into_ggml(const ttnn::Tensor& tensor, const struct ggml_tensor * node);
 

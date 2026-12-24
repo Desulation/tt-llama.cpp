@@ -253,6 +253,7 @@ ggml_add_backend_library(ggml-metalium
     trace-reserve.cpp
     runtime-probe.cpp
     gguf-pack.cpp
+    experts-file.cpp
     gguf_linear.cpp
     sibling_matmul.cpp
     stream_block_matmul.cpp
@@ -683,6 +684,18 @@ if(_ggml_metalium_feature_moe_compute_local_output)
     endif()
 endif()
 message(STATUS "moe_compute GGUF expert weight formats: ${_ggml_metalium_feature_moe_compute_gguf_dtypes}")
+
+# moe_compute with two scale factors per expert (expert_scales, its last argument): the tuned expert stacks of an experts
+# file (experts-file.hpp). Without it a file that has factors is refused.
+set(_ggml_metalium_feature_moe_compute_expert_scales false)
+if(_ggml_metalium_feature_moe_compute_situ AND _ggml_metalium_feature_moe_compute_gguf_dtypes)
+    file(STRINGS "${_tt_metal_moe_compute_types}" _tt_metal_moe_compute_expert_scales REGEX "expert_scales")
+    if(_tt_metal_moe_compute_expert_scales)
+        target_compile_definitions(ggml-metalium PRIVATE GGML_METALIUM_HAVE_MOE_COMPUTE_EXPERT_SCALES=1)
+        set(_ggml_metalium_feature_moe_compute_expert_scales true)
+    endif()
+endif()
+message(STATUS "moe_compute expert scale factors: ${_ggml_metalium_feature_moe_compute_expert_scales}")
 
 # ttnn's multi-core DRAM-sharded pipeline reading B in transposed tiles (the DRAM-sharded store's form): its compute kernel
 # takes IN1_TRANSPOSE_TILE. Without it the decode_matmul_pipeline path keeps the single-reader program.
