@@ -761,6 +761,15 @@ void pack(ggml_backend_metalium_context * ctx, const ggml_metalium_moe_ffn & sit
     }
     weights->mapping = std::make_shared<ttnn::Tensor>(ttnn::Tensor(tt::tt_metal::HostBuffer(std::move(mapping)),
         ttnn::Shape({devices, all}), DataType::UINT16, Layout::ROW_MAJOR).to_device(mesh));
+    if (const ggml_metalium_experts_stack * from_file = metalium_file_stack(stack_leaves[2]); from_file != nullptr && from_file->scales != nullptr) {
+        for (const ggml_tensor * leaf : stack_leaves) {
+            const ggml_metalium_experts_stack * other = metalium_file_stack(leaf);
+            GGML_ASSERT(leaf == nullptr || (other != nullptr && other->scales == from_file->scales));   // one layer's stacks
+        }
+        weights->scales = std::make_shared<ttnn::Tensor>(ttnn::Tensor(
+            tt::tt_metal::HostBuffer(std::vector<float>(from_file->scales, from_file->scales + 2 * from_file->experts)),
+            ttnn::Shape({1, 1, 1, 2 * all}), DataType::FLOAT32, Layout::ROW_MAJOR).to_device(mesh, ttnn::DRAM_MEMORY_CONFIG));
+    }
     weights->ep = layout.ep;
     weights->share_tiles = layout.share;
     weights->all_experts = all;
@@ -847,9 +856,17 @@ ttnn::Tensor ids_rows_of(const ggml_metalium_moe_ffn & site, uint32_t tokens, ui
     return ttnn::to_layout(ids, Layout::ROW_MAJOR);
 }
 
+#ifdef GGML_METALIUM_HAVE_MOE_COMPUTE_EXPERT_SCALES
+std::optional<ttnn::Tensor> scales_of(const ggml_metalium_moe_compute_weights & packed)
+{
+    return packed.scales != nullptr ? std::optional<ttnn::Tensor>(*packed.scales) : std::nullopt;
+}
+#endif
+
 // The op's expert rows program for one call (moe_compute's own path choice and parameters, as its invoke builds them for
 // a mesh axis of one chip), or nullopt where the op would take its ring program: [rows, routing table]. The ring program
-// reads no GGUF records: over them the op refuses such a call before anything runs, and `refused` takes its reason.
+// reads no GGUF records and applies no scale factors: with either the op refuses such a call before anything runs, and
+// `refused` takes its reason.
 std::optional<std::vector<ttnn::Tensor>> expert_rows_direct(ttnn::MeshDevice * mesh, const ttnn::Tensor & x_rows, const ttnn::Tensor & id_rows,
                                                             const ttnn::Tensor & scores, const ggml_metalium_moe_compute_weights & packed,
                                                             const ttnn::Tensor & rows, uint32_t ff, bool biased, uint32_t cluster_axis,
@@ -909,12 +926,17 @@ std::optional<std::vector<ttnn::Tensor>> expert_rows_direct(ttnn::MeshDevice * m
     GGML_ASSERT(!situ_beta && !situ_linear_beta);
 #endif
     const std::optional<ttnn::Tensor> output = rows;
+#ifdef GGML_METALIUM_HAVE_MOE_COMPUTE_EXPERT_SCALES
+    const std::optional<ttnn::Tensor> expert_scales = scales_of(packed);
+    const prim::MoEComputeInputs inputs{x_rows, id_rows, scores, *packed.mapping, *packed.w0_w1, *packed.w2, output, expert_scales};
+#else
     const prim::MoEComputeInputs inputs{x_rows, id_rows, scores, *packed.mapping, *packed.w0_w1, *packed.w2, output};
+#endif
     std::optional<prim::MoEExpertRowsParams> params;
     try {
         params = prim::select_moe_compute_expert_rows(args, inputs);
     } catch (const std::exception & e) {
-        if (!packed.records[2] || ggml_metalium_trace_capturing()) {
+        if ((!packed.records[2] && packed.scales == nullptr) || ggml_metalium_trace_capturing()) {
             throw;
         }
         refused = e.what();
@@ -922,7 +944,11 @@ std::optional<std::vector<ttnn::Tensor>> expert_rows_direct(ttnn::MeshDevice * m
     if (!params) {
         return std::nullopt;
     }
-    return ttnn::prim::moe_expert_rows(x_rows, id_rows, scores, *packed.mapping, *packed.w0_w1, *packed.w2, *params);
+    return ttnn::prim::moe_expert_rows(x_rows, id_rows, scores, *packed.mapping, *packed.w0_w1, *packed.w2, *params
+#ifdef GGML_METALIUM_HAVE_MOE_COMPUTE_EXPERT_SCALES
+        , expert_scales
+#endif
+        );
 }
 
 ttnn::Tensor rows_slice(const ttnn::Tensor & t, uint32_t first, uint32_t count)
@@ -1069,8 +1095,8 @@ const char * ggml_metalium_moe_compute_device_refusal(const ttnn::IDevice * devi
     return nullptr;
 }
 
-ttnn::Tensor ggml_metalium_moe_compute(ggml_backend_metalium_context * ctx, const ggml_metalium_moe_ffn & site,
-                                       const std::optional<ttnn::Tensor> & term, DataType dtype)
+static ttnn::Tensor moe_compute_sum(ggml_backend_metalium_context * ctx, const ggml_metalium_moe_ffn & site,
+                                    const std::optional<ttnn::Tensor> & term, DataType dtype)
 {
     if (!packed_current(site)) {
         pack(ctx, site);
@@ -1145,7 +1171,8 @@ ttnn::Tensor ggml_metalium_moe_compute(ggml_backend_metalium_context * ctx, cons
                 situ_linear_beta, refused);
             if (!refused.empty()) {
                 if (!take_fewer(count, refused)) {
-                    throw std::runtime_error("metalium: moe_compute over GGUF records does not take a call of " +
+                    throw std::runtime_error(std::string("metalium: moe_compute ") +
+                                             (packed.scales != nullptr ? "with scale factors" : "over GGUF records") + " does not take a call of " +
                                              std::to_string(count) + " tokens: " + refused);
                 }
                 continue;
@@ -1178,6 +1205,9 @@ ttnn::Tensor ggml_metalium_moe_compute(ggml_backend_metalium_context * ctx, cons
 #endif
                 , situ_beta, situ_linear_beta
 #endif
+#ifdef GGML_METALIUM_HAVE_MOE_COMPUTE_EXPERT_SCALES
+                , scales_of(packed)
+#endif
                 );
         } catch (const std::exception & e) {
             // the op's ring program, which it takes where the expert rows path's circular buffers do not fit beside the
@@ -1209,6 +1239,20 @@ ttnn::Tensor ggml_metalium_moe_compute(ggml_backend_metalium_context * ctx, cons
         sum = metalium_ccl(sum, collective->call, state, ggml_metalium_trace_capturing());
     }
     return sum;
+}
+
+ttnn::Tensor ggml_metalium_moe_compute(ggml_backend_metalium_context * ctx, const ggml_metalium_moe_ffn & site,
+                                       const std::optional<ttnn::Tensor> & term, DataType dtype)
+{
+    try {
+        return moe_compute_sum(ctx, site, term, dtype);
+    } catch (const std::exception & e) {
+        const ggml_tensor * down = leaf_of(site.down.stack);
+        if (const ggml_metalium_experts_stack * from_file = metalium_file_stack(down); from_file != nullptr && from_file->scales != nullptr) {
+            throw metalium_scaled_stack_error(down, e.what());
+        }
+        throw;
+    }
 }
 
 ggml_metalium_moe_compute_census ggml_metalium_moe_compute_counts()

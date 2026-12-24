@@ -5618,6 +5618,9 @@ MoeComputeLowering::site_of(ggml_tensor * node, const FusionFacts & facts, Metal
                 ggml_metalium_store_name(site->down_store), reason);
     }
     if (reason != nullptr) {
+        for (const ggml_tensor * stack : { site->gate.stack, site->up.stack, site->down.stack }) {
+            metalium_scaled_stack_refused(stack, reason);
+        }
         return std::nullopt;
     }
     return site;
