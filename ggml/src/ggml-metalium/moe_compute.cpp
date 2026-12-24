@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
 #include <mutex>
 
 #include <fmt/format.h>
@@ -1095,11 +1096,27 @@ const char * ggml_metalium_moe_compute_device_refusal(const ttnn::IDevice * devi
     return nullptr;
 }
 
+// GGML_METALIUM_TEST_MOE_SCALES_OOM_AT=N (test hook): the process's N-th call over stacks with scale factors, and three after it, find no
+// room in DRAM.
+static void test_scales_oom()
+{
+    static const int64_t first = ggml_metalium_env_int("GGML_METALIUM_TEST_MOE_SCALES_OOM_AT", 0, 0, INT64_MAX);
+    static int64_t calls = 0;
+    if (first > 0 && ++calls >= first && calls < first + 4) {
+        metalium_log(GGML_LOG_LEVEL_INFO, "Metalium test: call {} over stacks with scale factors is out of memory", calls);
+        throw std::runtime_error("Out of Memory: Not enough space to allocate 1073741824 B DRAM buffer across 8 banks, where each bank needs to "
+                                 "store 134217728 B, but bank size is only 4272341376 B (allocated: 4272341376 B, free: 0 B, largest free block: 0 B)");
+    }
+}
+
 static ttnn::Tensor moe_compute_sum(ggml_backend_metalium_context * ctx, const ggml_metalium_moe_ffn & site,
                                     const std::optional<ttnn::Tensor> & term, DataType dtype)
 {
     if (!packed_current(site)) {
         pack(ctx, site);
+    }
+    if (extra_of(leaf_of(site.down.stack))->moe_compute->scales != nullptr) {
+        test_scales_oom();
     }
     (site.tokens == 1 ? g_sites_one_token : g_sites_tokens)++;
     const std::shared_ptr<ggml_metalium_moe_compute_weights> held = extra_of(leaf_of(site.down.stack))->moe_compute;
@@ -1244,11 +1261,26 @@ static ttnn::Tensor moe_compute_sum(ggml_backend_metalium_context * ctx, const g
 ttnn::Tensor ggml_metalium_moe_compute(ggml_backend_metalium_context * ctx, const ggml_metalium_moe_ffn & site,
                                        const std::optional<ttnn::Tensor> & term, DataType dtype)
 {
+    // A layer with scale factors that has not run yet has no other step to fall back to, and the warm-up ignores a failed pass: its
+    // failure ends the process. Once it has run, a failure (a chat out of memory) fails its graph as any other.
+    static std::mutex mutex;
+    static std::unordered_set<const ggml_tensor *> ran;
+    const ggml_tensor * down = leaf_of(site.down.stack);
+    const ggml_metalium_experts_stack * from_file = metalium_file_stack(down);
+    const bool scaled = from_file != nullptr && from_file->scales != nullptr;
+    const auto has_run = [&] {
+        std::lock_guard<std::mutex> lock(mutex);
+        return ran.count(down) != 0;
+    };
     try {
-        return moe_compute_sum(ctx, site, term, dtype);
+        ttnn::Tensor sum = moe_compute_sum(ctx, site, term, dtype);
+        if (scaled && !has_run()) {
+            std::lock_guard<std::mutex> lock(mutex);
+            ran.insert(down);
+        }
+        return sum;
     } catch (const std::exception & e) {
-        const ggml_tensor * down = leaf_of(site.down.stack);
-        if (const ggml_metalium_experts_stack * from_file = metalium_file_stack(down); from_file != nullptr && from_file->scales != nullptr) {
+        if (scaled && !has_run()) {
             throw metalium_scaled_stack_error(down, e.what());
         }
         throw;

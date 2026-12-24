@@ -799,7 +799,7 @@ const ggml_metalium_experts_stack * metalium_file_stack(const ggml_tensor * tens
 void metalium_file_stack_uploaded(const ggml_metalium_experts_stack & stack);
 // Ends the process if the file does not belong to the model's tensor.
 void metalium_file_stack_check(const ggml_tensor * tensor, const ggml_metalium_experts_stack & stack, const void * data, size_t size);
-// One line about the file, at the first graph.
+// At the first graph: one line about the file, and the end of the process if stacks of it did not go to the device.
 void metalium_file_report();
 // Only the fused expert step applies a stack's scale factors. Any other reader ends the process: it would compute with wrong values,
 // and a failed pass is not enough, as llama.cpp's warm-up ignores one.
@@ -807,7 +807,7 @@ void metalium_file_report();
 // metalium_scaled_stack_abort if `tensor` is such a stack or a view of one, with the reason its layer has no fused step.
 void metalium_scaled_stack_guard(const ggml_tensor * tensor, const char * reader);
 void metalium_scaled_stack_refused(const ggml_tensor * stack, const char * why);
-// A failure of the fused step over stacks with scale factors, with the text of the exception it stands for.
+// A failure of the fused step over stacks with scale factors that it has not run yet, with the text of the exception it stands for.
 struct metalium_scaled_stack_error : std::runtime_error {
     const ggml_tensor * stack;
     metalium_scaled_stack_error(const ggml_tensor * stack, const char * what) : std::runtime_error(what), stack(stack) {}

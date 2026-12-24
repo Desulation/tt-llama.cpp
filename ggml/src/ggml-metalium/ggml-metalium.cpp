@@ -1936,9 +1936,14 @@ void metalium_file_report() {
         first = std::next(last);
     }
     std::lock_guard<std::mutex> lock(g_file_stacks_mutex);
-    metalium_log(g_file_stacks_uploaded.size() == file->stacks().size() ? GGML_LOG_LEVEL_INFO : GGML_LOG_LEVEL_WARN,
-        "Metalium: experts file {} ({}): {} of {} stacks on the card, {}", file->path(), file->source(), g_file_stacks_uploaded.size(),
-        file->stacks().size(), layers.empty() ? "no scale factors" : "layers " + layers + " with scale factors");
+    metalium_log(GGML_LOG_LEVEL_INFO, "Metalium: experts file {} ({}): {} of {} stacks on the card, {}", file->path(), file->source(),
+        g_file_stacks_uploaded.size(), file->stacks().size(), layers.empty() ? "no scale factors" : "layers " + layers + " with scale factors");
+    for (const auto & stack : file->stacks()) {
+        if (g_file_stacks_uploaded.count(stack.name) == 0) {
+            GGML_ABORT("metalium: %s of the experts file %s is not on the card (%zu of %zu stacks are): the model has no such stack, or keeps it on the CPU (-ngl)",
+                       stack.name.c_str(), file->path().c_str(), g_file_stacks_uploaded.size(), file->stacks().size());
+        }
+    }
 }
 
 void metalium_scaled_stack_abort(const ggml_tensor * stack, const char * why) {
