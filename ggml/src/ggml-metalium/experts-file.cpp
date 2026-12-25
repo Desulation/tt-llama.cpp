@@ -152,6 +152,7 @@ std::string ggml_metalium_experts_file::load()
     };
     std::map<std::string, std::vector<std::string>> parts;   // of each layer
     std::map<std::string, int64_t> layer_experts;
+    std::map<std::string, ggml_metalium_store> layer_store;
     for (size_t i = 0; i < count; ++i) {
         ggml_metalium_experts_stack stack;
         stack.name = gguf_get_arr_str(in.gguf, names, i);
@@ -160,8 +161,10 @@ std::string ggml_metalium_experts_file::load()
             return "'" + stack.name + "' is not an expert stack's name, or is there twice";
         }
         const std::string format = gguf_get_arr_str(in.gguf, arrays[0].id, i);
-        if (format != ggml_metalium_store_name(ggml_metalium_store::bfloat4_b)) {
-            return stack.name + ": format " + format + ", this build reads BFLOAT4_B";
+        if (format == ggml_metalium_store_name(ggml_metalium_store::bfloat8_b)) {
+            stack.store = ggml_metalium_store::bfloat8_b;
+        } else if (format != ggml_metalium_store_name(ggml_metalium_store::bfloat4_b)) {
+            return stack.name + ": format " + format + ", this build reads BFLOAT4_B and BFLOAT8_B";
         }
         stack.fingerprint = static_cast<const uint64_t *>(gguf_get_arr_data(in.gguf, arrays[1].id))[i];
         const int64_t * shape = static_cast<const int64_t *>(gguf_get_arr_data(in.gguf, arrays[2].id)) + 3 * i;
@@ -187,6 +190,9 @@ std::string ggml_metalium_experts_file::load()
         const auto [known, first] = layer_experts.emplace(layer, stack.experts);
         if (!first && known->second != stack.experts) {
             return layer + ": its stacks have different numbers of experts";
+        }
+        if (layer_store.emplace(layer, stack.store).first->second != stack.store) {
+            return layer + ": its stacks have different formats";
         }
         parts[layer].push_back(part);
         stacks_.push_back(std::move(stack));
