@@ -1879,6 +1879,13 @@ static const ggml_metalium_experts_file * metalium_experts_file() {
             if (opened == nullptr) {
                 GGML_ABORT("metalium: %s", error.c_str());
             }
+#ifdef GGML_METALIUM_HAVE_MOE_COMPUTE_BFP8
+            for (const auto & stack : opened->stacks()) {
+                if (stack.store == ggml_metalium_store::bfloat8_b) {
+                    ggml_metalium_moe_tiles8 = true;
+                }
+            }
+#endif
         }
         return opened;
     }();
@@ -1911,33 +1918,44 @@ void metalium_file_stack_check(const ggml_tensor * tensor, const ggml_metalium_e
     }
 }
 
+// {0, 1, 2, 5} as "0-2, 5"
+static std::string metalium_layer_spans(const std::set<int> & numbers) {
+    std::string spans;
+    for (auto first = numbers.begin(); first != numbers.end();) {
+        auto last = first;
+        for (auto next = std::next(last); next != numbers.end() && *next == *last + 1; ++next) {
+            last = next;
+        }
+        spans += fmt::format("{}{}", spans.empty() ? "" : ", ", *first);
+        if (last != first) {
+            spans += fmt::format("-{}", *last);
+        }
+        first = std::next(last);
+    }
+    return spans;
+}
+
 void metalium_file_report() {
     static std::atomic<bool> reported{false};
     const ggml_metalium_experts_file * file = metalium_experts_file();
     if (file == nullptr || reported.exchange(true)) {
         return;
     }
-    std::set<int> scaled;
+    std::set<int> scaled, eight;
     for (const auto & stack : file->stacks()) {
+        const int layer = std::atoi(stack.name.c_str() + 4);   // blk.N
         if (stack.scales != nullptr) {
-            scaled.insert(std::atoi(stack.name.c_str() + 4));   // blk.N
+            scaled.insert(layer);
         }
-    }
-    std::string layers;
-    for (auto first = scaled.begin(); first != scaled.end();) {
-        auto last = first;
-        for (auto next = std::next(last); next != scaled.end() && *next == *last + 1; ++next) {
-            last = next;
+        if (stack.store == ggml_metalium_store::bfloat8_b) {
+            eight.insert(layer);
         }
-        layers += fmt::format("{}{}", layers.empty() ? "" : ", ", *first);
-        if (last != first) {
-            layers += fmt::format("-{}", *last);
-        }
-        first = std::next(last);
     }
     std::lock_guard<std::mutex> lock(g_file_stacks_mutex);
-    metalium_log(GGML_LOG_LEVEL_INFO, "Metalium: experts file {} ({}): {} of {} stacks on the card, {}", file->path(), file->source(),
-        g_file_stacks_uploaded.size(), file->stacks().size(), layers.empty() ? "no scale factors" : "layers " + layers + " with scale factors");
+    metalium_log(GGML_LOG_LEVEL_INFO, "Metalium: experts file {} ({}): {} of {} stacks on the card, {}{}", file->path(), file->source(),
+        g_file_stacks_uploaded.size(), file->stacks().size(),
+        scaled.empty() ? "no scale factors" : "layers " + metalium_layer_spans(scaled) + " with scale factors",
+        eight.empty() ? "" : ", layers " + metalium_layer_spans(eight) + " in BFLOAT8_B");
     for (const auto & stack : file->stacks()) {
         if (g_file_stacks_uploaded.count(stack.name) == 0) {
             GGML_ABORT("metalium: %s of the experts file %s is not on the card (%zu of %zu stacks are): the model has no such stack, or keeps it on the CPU (-ngl)",
@@ -1946,17 +1964,30 @@ void metalium_file_report() {
     }
 }
 
-void metalium_scaled_stack_abort(const ggml_tensor * stack, const char * why) {
+void metalium_file_stack_abort(const ggml_tensor * stack, const char * why) {
     const ggml_metalium_experts_stack * held = metalium_file_stack(stack);
-    GGML_ABORT("metalium: '%s' from %s has scale factors that only the fused expert step applies: %s",
-               held != nullptr ? held->name.c_str() : stack->name, metalium_experts_file()->path().c_str(), why);
+    GGML_ABORT("metalium: '%s' from %s%s: %s", held != nullptr ? held->name.c_str() : stack->name, metalium_experts_file()->path().c_str(),
+               held != nullptr && held->scales == nullptr ? ": the fused expert step does not take it"
+                                                          : " has scale factors that only the fused expert step applies", why);
 }
 
-void metalium_scaled_stack_refused(const ggml_tensor * stack, const char * why) {
+void metalium_file_stack_refused(const ggml_tensor * stack, const char * why) {
     const ggml_metalium_experts_stack * held = metalium_file_stack(stack);
-    if (held != nullptr && held->scales != nullptr) {
-        std::lock_guard<std::mutex> lock(g_file_stacks_mutex);
+    if (held == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_file_stacks_mutex);
+    if (held->scales != nullptr) {
         g_scaled_stacks_refused[held->name] = why;
+        return;
+    }
+    if (g_file_stacks_uploaded.count(held->name) == 0) {
+        return;   // llama.cpp plans a graph before it loads, with its log off, to see whether the model fits
+    }
+    static std::unordered_set<std::string> warned;   // by layer
+    const std::string layer = held->name.substr(0, held->name.find(".ffn_"));
+    if (warned.insert(layer).second) {
+        metalium_log(GGML_LOG_LEVEL_WARN, "Metalium experts file: {} runs without the fused step (slower): {}", layer, why);
     }
 }
 
@@ -1972,7 +2003,7 @@ void metalium_scaled_stack_guard(const ggml_tensor * tensor, const char * reader
             why = known->second;
         }
     }
-    metalium_scaled_stack_abort(tensor, fmt::format("{} ({})", why, reader).c_str());
+    metalium_file_stack_abort(tensor, fmt::format("{} ({})", why, reader).c_str());
 }
 
 std::optional<ggml_type> metalium_tensor_gguf_records(const ggml_tensor * tensor, bool blackhole) {
@@ -2134,26 +2165,26 @@ ggml_metalium_store metalium_block_float_store(ggml_type type, bool dense_beside
 
 // GGML_METALIUM_MOE_COMPUTE_EXPERTS_BF4 (policy-storage.hpp ggml_metalium_expert_stack_bf4_requant): default on, 0 turns it off.
 static const bool g_moe_compute_experts_bf4 = ggml_metalium_env_flag("GGML_METALIUM_MOE_COMPUTE_EXPERTS_BF4", true);
-bool metalium_expert_stack_bf4(const ggml_tensor * tensor) {
+std::optional<ggml_metalium_store> metalium_expert_stack_store(const ggml_tensor * tensor) {
     const ggml_tensor * storage = tensor->view_src != nullptr ? tensor->view_src : tensor;
-    if (metalium_file_stack(tensor) != nullptr) {
-        return true;
+    if (const ggml_metalium_experts_stack * held = metalium_file_stack(tensor)) {
+        return held->store;
     }
     if (storage->type != GGML_TYPE_Q6_K) {
-        return false;
+        return std::nullopt;
     }
     static const ggml_metalium_arch_switch moe_compute_switch = ggml_metalium_env_switch("GGML_METALIUM_MOE_COMPUTE");
     const bool blackhole = g_metalium_blackhole.load(std::memory_order_relaxed);
     if (!ggml_metalium_expert_stack_bf4_requant(g_moe_compute_experts_bf4, moe_compute_switch, blackhole, storage->type,
             ggml_metalium_is_expert_stack(storage),
             metalium_block_float_override(storage->type).has_value() || metalium_gguf_records(storage->type, blackhole))) {
-        return false;
+        return std::nullopt;
     }
     static std::atomic<bool> announced{false};
     if (!announced.exchange(true)) {
         metalium_log(GGML_LOG_LEVEL_DEBUG, "Metalium runtime storage policy: GGML_TYPE_Q6_K expert stacks -> BFLOAT4_B (moe_compute)");
     }
-    return true;
+    return ggml_metalium_store::bfloat4_b;
 }
 
 static tt::tt_metal::DataType metalium_store_dtype(ggml_metalium_store store) {
@@ -2287,8 +2318,8 @@ tt::tt_metal::DataType ggml2tt_type_for_tensor(
         if (ggml_metalium_block_float_type(tensor->type) && metalium_dense_beside_expert_stacks(tensor)) {
             return metalium_store_dtype(metalium_block_float_store(tensor->type, true));
         }
-        if (metalium_expert_stack_bf4(tensor)) {
-            return tt::tt_metal::DataType::BFLOAT4_B;
+        if (const auto store = metalium_expert_stack_store(tensor)) {
+            return metalium_store_dtype(*store);
         }
     }
     return ggml2tt_type(tensor->type, arch);
@@ -2300,8 +2331,8 @@ static bool is_ggml_type_supported_by_metalium(ggml_type ggtype, tt::ARCH arch) 
 
 // The store the row gather reads a table from: its block-float store, BFLOAT16 for a float type.
 ggml_metalium_store ggml_metalium_tensor_store(const ggml_tensor * tensor) {
-    if (metalium_expert_stack_bf4(tensor)) {
-        return ggml_metalium_store::bfloat4_b;
+    if (const auto store = metalium_expert_stack_store(tensor)) {
+        return *store;
     }
     return ggml_metalium_block_float_type(tensor->type)
         ? metalium_block_float_store(tensor->type, metalium_dense_beside_expert_stacks(tensor)) : ggml_metalium_store::bfloat16;
@@ -10748,6 +10779,12 @@ struct metalium_trace_dispatch {
                 metalium_log(GGML_LOG_LEVEL_DEBUG, "Metalium trace: not capturing key {:016x} ({} nodes) this pass: {}; it needs {} MB (the largest allocation {} MB, results {} MB, held {} MB of which {} MB measured on its eager pass, temporaries {} MB) beside {} MB kept free (the release schedule's planned room and the results it keeps bound) and the device has {} MB free in blocks of at most {} MB; running it eagerly",
                     graph_key, graph->n_nodes, decision.reason, footprint.planned >> 20, footprint.largest >> 20, state->result_bytes >> 20,
                     held >> 20, state->eager_released_held_bytes >> 20, temporaries >> 20, kept_free >> 20, free_bytes >> 20, largest_block >> 20);
+                static bool warned = false;
+                if(!warned) {
+                    warned = true;
+                    metalium_log(GGML_LOG_LEVEL_WARN, "Metalium: too little free DRAM to record a step ({} MB beside {} MB kept free, {} MB are free): it runs op by op, several times slower. A shorter context (-c) or a smaller -ub makes room",
+                        footprint.planned >> 20, kept_free >> 20, free_bytes >> 20);
+                }
             }
         }
         return false;
@@ -14536,8 +14573,8 @@ static enum ggml_status ggml_backend_metalium_graph_compute_pass(ggml_backend_t 
                     continue;
                 }
                 if(!trace.recover_eager_oom(e, pass_graph, node, i, round)) {
-                    if(const auto * scaled = dynamic_cast<const metalium_scaled_stack_error *>(&e)) {
-                        metalium_scaled_stack_abort(scaled->stack, e.what());
+                    if(const auto * held = dynamic_cast<const metalium_file_stack_error *>(&e)) {
+                        metalium_file_stack_abort(held->stack, e.what());
                     }
                     throw;
                 }
@@ -14798,8 +14835,9 @@ static const char * metalium_mul_mat_id_launch_refusal(ggml_backend_metalium_dev
     const uint32_t fold = held.fold;
     const uint32_t k_tiles = static_cast<uint32_t>(held.k / tt::constants::TILE_WIDTH) / fold;
     const uint32_t n_tiles = static_cast<uint32_t>(held.n / tt::constants::TILE_WIDTH) * fold;
-    const tt::tt_metal::DataType stack_dtype = metalium_file_stack(as) != nullptr ? tt::tt_metal::DataType::BFLOAT4_B
-                                                                                 : ggml2tt_type(as->type, ctx->device->arch());
+    const ggml_metalium_experts_stack * from_file = metalium_file_stack(as);
+    const tt::tt_metal::DataType stack_dtype = from_file != nullptr ? metalium_store_dtype(from_file->store)
+                                                                    : ggml2tt_type(as->type, ctx->device->arch());
     const uint32_t stack_tile_bytes = static_cast<uint32_t>(tt::tt_metal::tile_size(stack_dtype));
     ggml_metalium_sparse_matmul_grid_refusal grid_refusal = ggml_metalium_sparse_matmul_grid_refusal::none;
     const auto plan = ggml_metalium_sparse_matmul_grid_policy(

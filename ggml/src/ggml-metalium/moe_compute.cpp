@@ -55,7 +55,17 @@ namespace {
 using tt::tt_metal::DataType;
 using tt::tt_metal::Layout;
 
-constexpr size_t tile_words = GGML_METALIUM_TILE_BYTES_BFLOAT4_B / sizeof(uint32_t);
+constexpr size_t tile_words_of(ggml_metalium_store store)
+{
+    return ggml_metalium_store_tile_bytes(store) / sizeof(uint32_t);
+}
+
+DataType tile_dtype(ggml_metalium_store store)
+{
+    GGML_ASSERT(store == ggml_metalium_store::bfloat4_b || store == ggml_metalium_store::bfloat8_b);
+    return store == ggml_metalium_store::bfloat8_b ? DataType::BFLOAT8_B : DataType::BFLOAT4_B;
+}
+
 // The op's combine grid height: tokens a call takes are 32 x this x the width it derives from H (at most 4).
 constexpr uint32_t token_parallel_cores = 4;
 
@@ -318,7 +328,7 @@ bool packed_current(const ggml_metalium_moe_ffn & site)
     return true;
 }
 
-// A stack's expert tiles on the chip at `coord` as the host words of its [1, E, K, N] BFLOAT4_B device tensor (the chip's
+// A stack's expert tiles on the chip at `coord` as the host words of its [1, E, K, N] device tensor of tiles (the chip's
 // shard of a tensor-parallel split).
 ttnn::Tensor stack_words(const ggml_tensor * stack, std::array<uint32_t, 2> coord)
 {
@@ -329,6 +339,7 @@ ttnn::Tensor stack_words(const ggml_tensor * stack, std::array<uint32_t, 2> coor
 // the bias of their 32 columns and whose other rows are zero, packed to BFLOAT4_B.
 std::vector<uint32_t> bias_tiles(const ggml_tensor * bias, uint32_t experts, uint32_t first, uint32_t n)
 {
+    constexpr size_t tile_words = tile_words_of(ggml_metalium_store::bfloat4_b);
     std::vector<uint32_t> words;
     if (bias == nullptr) {
         return words;
@@ -520,10 +531,19 @@ void unpack_records(const ggml_metalium_moe_compute_weights & weights, bool gate
 }
 #endif
 
-// The bytes a chip of the packed W0/W1 and W2.
-std::array<uint64_t, 2> packed_bytes_of(const ggml_metalium_moe_pack_plan & plan, const stack_records & records)
+// The format of the tiles a site's stacks are packed as (its claim takes all in one, ggml_metalium_moe_compute_store_refusal);
+// BFLOAT4_B beside GGUF records.
+ggml_metalium_store tiles_of(const ggml_metalium_moe_ffn & site, const stack_records & records)
 {
-    std::array<uint64_t, 2> bytes = {plan.w0w1_tiles() * GGML_METALIUM_TILE_BYTES_BFLOAT4_B, plan.w2_tiles() * GGML_METALIUM_TILE_BYTES_BFLOAT4_B};
+    return !records[0] && !records[2] && site.down_store == ggml_metalium_store::bfloat8_b ? ggml_metalium_store::bfloat8_b
+                                                                                         : ggml_metalium_store::bfloat4_b;
+}
+
+// The bytes a chip of the packed W0/W1 and W2.
+std::array<uint64_t, 2> packed_bytes_of(const ggml_metalium_moe_pack_plan & plan, const stack_records & records, ggml_metalium_store tiles)
+{
+    const uint64_t tile_bytes = ggml_metalium_store_tile_bytes(tiles);
+    std::array<uint64_t, 2> bytes = {plan.w0w1_tiles() * tile_bytes, plan.w2_tiles() * tile_bytes};
 #ifdef GGML_METALIUM_HAVE_MOE_COMPUTE_GGUF_DTYPES
     const uint64_t slices = uint64_t(plan.shape.banks) * plan.shape.experts;
     if (records[0]) {
@@ -575,6 +595,9 @@ void pack(ggml_backend_metalium_context * ctx, const ggml_metalium_moe_ffn & sit
         records[i] = stack_leaves[i] != nullptr ? ggml_metalium_expert_records(stack_leaves[i]) : std::nullopt;
     }
     const bool gate_up_records = records[0].has_value(), down_records = records[2].has_value();
+    const ggml_metalium_store tiles = tiles_of(site, records);
+    const size_t tile_words = tile_words_of(tiles);
+    GGML_ASSERT(!plan.shape.bias || tiles == ggml_metalium_store::bfloat4_b);   // bias tiles are BFLOAT4_B
 #ifdef GGML_METALIUM_HAVE_MOE_COMPUTE_GGUF_DTYPES
     std::array<host_records, 3> record_hosts;
     std::vector<ttnn::Tensor> gate_hosts, up_hosts, down_hosts;
@@ -605,6 +628,7 @@ void pack(ggml_backend_metalium_context * ctx, const ggml_metalium_moe_ffn & sit
     for (size_t c = 0; c < chips.size(); ++c) {
         for (size_t i = 0; i < 3; ++i) {
             if (stack_leaves[i] != nullptr && !records[i]) {
+                GGML_ASSERT(extra_of(stack_leaves[i])->expert_stack->dtype() == tile_dtype(tiles));
                 shard_hosts[c][i] = stack_words(stack_leaves[i], chips[c]);
                 shard_words[c][i] = tt::tt_metal::host_buffer::get_as<uint32_t>(std::as_const(*shard_hosts[c][i]));
                 GGML_ASSERT(shard_words[c][i].size() >= stack_tiles[i] * tile_words);
@@ -633,7 +657,7 @@ void pack(ggml_backend_metalium_context * ctx, const ggml_metalium_moe_ffn & sit
         };
         const auto host = [&](std::vector<uint32_t> && words, const std::array<uint32_t, 6> & dims, const tt::tt_metal::MemoryConfig & config) {
             const tt::tt_metal::TensorSpec spec(ttnn::Shape({dims[0], dims[1], dims[2], dims[3], dims[4], dims[5]}),
-                tt::tt_metal::TensorLayout(DataType::BFLOAT4_B, tt::tt_metal::PageConfig(Layout::TILE), config));
+                tt::tt_metal::TensorLayout(tile_dtype(tiles), tt::tt_metal::PageConfig(Layout::TILE), config));
             GGML_ASSERT(words.size() * sizeof(uint32_t) == spec.compute_packed_buffer_size_bytes());
             return ttnn::Tensor(tt::tt_metal::HostBuffer(std::move(words)), spec);
         };
@@ -783,6 +807,7 @@ void pack(ggml_backend_metalium_context * ctx, const ggml_metalium_moe_ffn & sit
     }
     weights->stacks = stacks;
     weights->records = records;
+    weights->tiles = tiles;
     weights->shape = plan.shape;
     weights->fused = site.fused;
     // the packed weights hold every tile of the stacks, which go: the layer's expert weights take their DRAM once
@@ -800,9 +825,9 @@ void pack(ggml_backend_metalium_context * ctx, const ggml_metalium_moe_ffn & sit
     const std::string spread = layout.chips == 1 ? std::string()
         : layout.ep ? fmt::format(", {} whole experts on each of {} chips", experts, layout.chips)
                     : fmt::format(", ff {} a chip on each of {} chips", site.ff, layout.chips);
-    const std::array<uint64_t, 2> packed_bytes = packed_bytes_of(plan, records);
-    const auto store = [](const std::optional<ggml_type> & type) {
-        return !type ? "BFLOAT4_B" : *type == GGML_TYPE_Q4_K ? "Q4_K" : "Q5_0";
+    const std::array<uint64_t, 2> packed_bytes = packed_bytes_of(plan, records, tiles);
+    const auto store = [&](const std::optional<ggml_type> & type) {
+        return !type ? ggml_metalium_store_name(tiles) : *type == GGML_TYPE_Q4_K ? "Q4_K" : "Q5_0";
     };
     metalium_log_once(fmt::format("moe_compute: the MoE layers of {} experts (H {}, ff {}{}{}) packed into the op's weights in "
                                   "place of their expert stacks, {} + {} MiB a layer a chip (W0/W1 {}, W2 {})", all, site.hidden,
@@ -866,8 +891,8 @@ std::optional<ttnn::Tensor> scales_of(const ggml_metalium_moe_compute_weights & 
 
 // The op's expert rows program for one call (moe_compute's own path choice and parameters, as its invoke builds them for
 // a mesh axis of one chip), or nullopt where the op would take its ring program: [rows, routing table]. The ring program
-// reads no GGUF records and applies no scale factors: with either the op refuses such a call before anything runs, and
-// `refused` takes its reason.
+// reads no GGUF records or BFLOAT8_B tiles and applies no scale factors: with any of them the op refuses such a call before
+// anything runs, and `refused` takes its reason.
 std::optional<std::vector<ttnn::Tensor>> expert_rows_direct(ttnn::MeshDevice * mesh, const ttnn::Tensor & x_rows, const ttnn::Tensor & id_rows,
                                                             const ttnn::Tensor & scores, const ggml_metalium_moe_compute_weights & packed,
                                                             const ttnn::Tensor & rows, uint32_t ff, bool biased, uint32_t cluster_axis,
@@ -937,7 +962,8 @@ std::optional<std::vector<ttnn::Tensor>> expert_rows_direct(ttnn::MeshDevice * m
     try {
         params = prim::select_moe_compute_expert_rows(args, inputs);
     } catch (const std::exception & e) {
-        if ((!packed.records[2] && packed.scales == nullptr) || ggml_metalium_trace_capturing()) {
+        const bool ring_takes = !packed.records[2] && packed.scales == nullptr && packed.tiles == ggml_metalium_store::bfloat4_b;
+        if (ring_takes || ggml_metalium_trace_capturing()) {
             throw;
         }
         refused = e.what();
@@ -1005,6 +1031,7 @@ const char * ggml_metalium_moe_compute_device_refusal(const ttnn::IDevice * devi
         }
     }
 #endif
+    const ggml_metalium_store tiles = tiles_of(site, records);
     uint64_t stack_bytes = 0;
     for (size_t i = 0; i < 3; ++i) {
         const ggml_tensor * stack = stacks[i];
@@ -1035,12 +1062,12 @@ const char * ggml_metalium_moe_compute_device_refusal(const ttnn::IDevice * devi
             return "an expert stack is not held in the sparse matmul's [E, K, N] tiles";
         }
         const ttnn::Tensor & held = *meta->expert_stack;
-        if (held.dtype() != DataType::BFLOAT4_B || held.layout() != Layout::TILE ||
+        if (held.dtype() != tile_dtype(tiles) || held.layout() != Layout::TILE ||
             held.logical_shape() != ttnn::Shape({1u, static_cast<uint32_t>(site.experts), static_cast<uint32_t>(heights[i]),
                                                  static_cast<uint32_t>(widths[i])})) {
-            return "an expert stack is not held as BFLOAT4_B [E, K, N] tiles of the site's shape";
+            return "an expert stack is not held as [E, K, N] tiles of the site's shape and format";
         }
-        stack_bytes += static_cast<uint64_t>(site.experts) * (heights[i] / 32) * (widths[i] / 32) * GGML_METALIUM_TILE_BYTES_BFLOAT4_B;
+        stack_bytes += static_cast<uint64_t>(site.experts) * (heights[i] / 32) * (widths[i] / 32) * ggml_metalium_store_tile_bytes(tiles);
     }
     const ggml_metalium_moe_pack_plan plan = plan_of(device, site, layout_of(device, site));
     if (plan.shape.ring == 0) {
@@ -1054,7 +1081,7 @@ const char * ggml_metalium_moe_compute_device_refusal(const ttnn::IDevice * devi
         // other layers' packing, a stack given back), so a layer's path, and the logits, depended on the history.
         constexpr uint64_t room_floor = 256ull << 20;
         const uint64_t banks = plan.shape.banks;
-        const std::array<uint64_t, 2> packed_bytes = packed_bytes_of(plan, records);
+        const std::array<uint64_t, 2> packed_bytes = packed_bytes_of(plan, records, tiles);
         const uint64_t packed_bank = (packed_bytes[0] + packed_bytes[1]) / banks;
         const uint64_t growth = packed_bank > stack_bytes / banks ? packed_bank - stack_bytes / banks : 0;
         static constexpr const char * refusal = "the packed expert weights would leave less free DRAM than the passes need";
@@ -1096,14 +1123,14 @@ const char * ggml_metalium_moe_compute_device_refusal(const ttnn::IDevice * devi
     return nullptr;
 }
 
-// GGML_METALIUM_TEST_MOE_SCALES_OOM_AT=N (test hook): the process's N-th call over stacks with scale factors, and three after it, find no
-// room in DRAM.
+// GGML_METALIUM_TEST_MOE_SCALES_OOM_AT=N (test hook): the process's N-th call over stacks with scale factors or BFLOAT8_B tiles, and
+// three after it, find no room in DRAM.
 static void test_scales_oom()
 {
     static const int64_t first = ggml_metalium_env_int("GGML_METALIUM_TEST_MOE_SCALES_OOM_AT", 0, 0, INT64_MAX);
     static int64_t calls = 0;
     if (first > 0 && ++calls >= first && calls < first + 4) {
-        metalium_log(GGML_LOG_LEVEL_INFO, "Metalium test: call {} over stacks with scale factors is out of memory", calls);
+        metalium_log(GGML_LOG_LEVEL_INFO, "Metalium test: call {} over stacks of the experts file is out of memory", calls);
         throw std::runtime_error("Out of Memory: Not enough space to allocate 1073741824 B DRAM buffer across 8 banks, where each bank needs to "
                                  "store 134217728 B, but bank size is only 4272341376 B (allocated: 4272341376 B, free: 0 B, largest free block: 0 B)");
     }
@@ -1115,12 +1142,13 @@ static ttnn::Tensor moe_compute_sum(ggml_backend_metalium_context * ctx, const g
     if (!packed_current(site)) {
         pack(ctx, site);
     }
-    if (extra_of(leaf_of(site.down.stack))->moe_compute->scales != nullptr) {
-        test_scales_oom();
-    }
     (site.tokens == 1 ? g_sites_one_token : g_sites_tokens)++;
     const std::shared_ptr<ggml_metalium_moe_compute_weights> held = extra_of(leaf_of(site.down.stack))->moe_compute;
     ggml_metalium_moe_compute_weights & packed = *held;
+    const bool eight = packed.tiles == ggml_metalium_store::bfloat8_b;
+    if (packed.scales != nullptr || eight) {
+        test_scales_oom();
+    }
     ttnn::MeshDevice * mesh = ctx->device->get_mesh_device().get();
     const uint32_t tokens = static_cast<uint32_t>(site.tokens), k = static_cast<uint32_t>(site.k);
     // the op's intermediate size and experts a chip as packed (whole experts a chip: the whole ff, E / chips)
@@ -1133,8 +1161,11 @@ static ttnn::Tensor moe_compute_sum(ggml_backend_metalium_context * ctx, const g
     ttnn::Tensor ids = ids_rows_of(site, tokens, k);
     const ttnn::Tensor weights = ggml_metalium_moe_slot_coefficients(site.weights, nullptr);
 
-    const ttnn::DeviceComputeKernelConfig expert_config = make_matmul_compute_kernel_config(
-        ctx->device, DataType::BFLOAT4_B, site.down.stack, false, GGML_PREC_DEFAULT);
+    ttnn::DeviceComputeKernelConfig expert_config = make_matmul_compute_kernel_config(
+        ctx->device, tile_dtype(packed.tiles), site.down.stack, false, GGML_PREC_DEFAULT);
+    if (eight && expert_config.math_fidelity == tt::tt_metal::MathFidelity::LoFi) {
+        expert_config.math_fidelity = tt::tt_metal::MathFidelity::HiFi2;   // LoFi drops bits of the weights and is no faster here
+    }
     const auto activation = activation_of(site);
     // SITU's betas (MoEActivationFunction::SITU only)
     const std::optional<float> situ_beta = site.situ ? std::optional<float>(site.situ_beta) : std::nullopt;
@@ -1188,8 +1219,8 @@ static ttnn::Tensor moe_compute_sum(ggml_backend_metalium_context * ctx, const g
                 situ_linear_beta, refused);
             if (!refused.empty()) {
                 if (!take_fewer(count, refused)) {
-                    throw std::runtime_error(std::string("metalium: moe_compute ") +
-                                             (packed.scales != nullptr ? "with scale factors" : "over GGUF records") + " does not take a call of " +
+                    const char * with = packed.scales != nullptr ? "with scale factors" : eight ? "over BFLOAT8_B tiles" : "over GGUF records";
+                    throw std::runtime_error(std::string("metalium: moe_compute ") + with + " does not take a call of " +
                                              std::to_string(count) + " tokens: " + refused);
                 }
                 continue;
@@ -1261,27 +1292,27 @@ static ttnn::Tensor moe_compute_sum(ggml_backend_metalium_context * ctx, const g
 ttnn::Tensor ggml_metalium_moe_compute(ggml_backend_metalium_context * ctx, const ggml_metalium_moe_ffn & site,
                                        const std::optional<ttnn::Tensor> & term, DataType dtype)
 {
-    // A layer with scale factors that has not run yet has no other step to fall back to, and the warm-up ignores a failed pass: its
-    // failure ends the process. Once it has run, a failure (a chat out of memory) fails its graph as any other.
+    // A layer with scale factors or BFLOAT8_B tiles has no second program (the op's ring takes neither), and the warm-up ignores a
+    // failed pass: a failure before it has run ends the process. Once it has run, a failure (a chat out of memory) fails its graph as any other.
     static std::mutex mutex;
     static std::unordered_set<const ggml_tensor *> ran;
     const ggml_tensor * down = leaf_of(site.down.stack);
     const ggml_metalium_experts_stack * from_file = metalium_file_stack(down);
-    const bool scaled = from_file != nullptr && from_file->scales != nullptr;
+    const bool bound = from_file != nullptr && (from_file->scales != nullptr || from_file->store == ggml_metalium_store::bfloat8_b);
     const auto has_run = [&] {
         std::lock_guard<std::mutex> lock(mutex);
         return ran.count(down) != 0;
     };
     try {
         ttnn::Tensor sum = moe_compute_sum(ctx, site, term, dtype);
-        if (scaled && !has_run()) {
+        if (bound && !has_run()) {
             std::lock_guard<std::mutex> lock(mutex);
             ran.insert(down);
         }
         return sum;
     } catch (const std::exception & e) {
-        if (scaled && !has_run()) {
-            throw metalium_scaled_stack_error(down, e.what());
+        if (bound && !has_run()) {
+            throw metalium_file_stack_error(down, e.what());
         }
         throw;
     }
@@ -1319,6 +1350,7 @@ void ggml_metalium_moe_compute_restore(ggml_tensor_extra_metalium * meta)
         throw std::runtime_error("metalium: an expert stack held in moe_compute's packed weights is given back on an eager pass");
     }
     const std::shared_ptr<ggml_metalium_moe_compute_weights> weights = meta->moe_compute;
+    const size_t tile_words = tile_words_of(weights->tiles);
     const ggml_metalium_moe_pack_plan plan = ggml_metalium_moe_pack_plan_of(weights->shape);
     ttnn::MeshDevice * mesh = weights->w0_w1->device();
     const std::vector<std::array<uint32_t, 2>> chips = chips_of(mesh);
@@ -1400,7 +1432,7 @@ void ggml_metalium_moe_compute_restore(ggml_tensor_extra_metalium * meta)
         for (auto & chip : words) {
             if (dropped[i] && !weights->records[i]) {
                 const tt::tt_metal::TensorSpec spec(ttnn::Shape({1u, all, dims[i][0] * 32, dims[i][1] * 32}),
-                    tt::tt_metal::TensorLayout(DataType::BFLOAT4_B, tt::tt_metal::PageConfig(Layout::TILE), ttnn::DRAM_MEMORY_CONFIG));
+                    tt::tt_metal::TensorLayout(tile_dtype(weights->tiles), tt::tt_metal::PageConfig(Layout::TILE), ttnn::DRAM_MEMORY_CONFIG));
                 hosts[i].emplace_back(tt::tt_metal::HostBuffer(std::move(chip[i])), spec);
             }
         }

@@ -205,10 +205,10 @@ struct ggml_metalium_group_rows {
 
 // A MoE layer's expert weights in the layout ttnn::experimental::moe_compute reads (moe_compute.cpp), shared by the leaves
 // of its gate (or gate_up), up and down stacks: W0/W1 from the gate and up stacks with their bias rows, W2 from the down
-// stack with its bias row, both BFLOAT4_B tiles or the stacks' GGUF records, height-sharded over the DRAM banks (on a mesh each chip's own, from its shard of
-// a tensor-parallel split), and the op's expert mapping (every expert on every chip). Built on the layer's first eager
-// moe_compute pass from the stacks' tiles, which then drops the stacks (the packed weights hold every tile of them); a
-// reader of a stack outside the claim gets it back from the packed tiles
+// stack with its bias row, both BFLOAT4_B or BFLOAT8_B tiles or the stacks' GGUF records, height-sharded over the DRAM banks
+// (on a mesh each chip's own, from its shard of a tensor-parallel split), and the op's expert mapping (every expert on every
+// chip). Built on the layer's first eager moe_compute pass from the stacks' tiles, which then drops the stacks (the packed
+// weights hold every tile of them); a reader of a stack outside the claim gets it back from the packed tiles
 // (ggml_metalium_moe_compute_restore). Built again when a stack or a bias was uploaded since (`from`); released with the
 // leaves.
 struct ggml_metalium_moe_compute_weights {
@@ -223,7 +223,8 @@ struct ggml_metalium_moe_compute_weights {
     std::shared_ptr<ttnn::Tensor> scales;
     // the stacks' mesh placements (a tensor-parallel split holds each chip's shard), which a stack given back takes
     std::array<std::optional<tt::tt_metal::TensorTopology>, 3> topology;
-    // the stacks packed from GGUF records, by the records' type; empty: from BFLOAT4_B tiles
+    ggml_metalium_store tiles = ggml_metalium_store::bfloat4_b;   // the format of the packed tiles
+    // the stacks packed from GGUF records, by the records' type; empty: from tiles
     std::array<std::optional<ggml_type>, 3> records;
     std::array<std::shared_ptr<const ttggml::gguf_linear_plan>, 3> record_plans;   // where a stack given back places them
     ggml_metalium_moe_pack_shape shape;
@@ -803,14 +804,16 @@ void metalium_file_stack_check(const ggml_tensor * tensor, const ggml_metalium_e
 void metalium_file_report();
 // Only the fused expert step applies a stack's scale factors. Any other reader ends the process: it would compute with wrong values,
 // and a failed pass is not enough, as llama.cpp's warm-up ignores one.
-[[noreturn]] void metalium_scaled_stack_abort(const ggml_tensor * stack, const char * why);
-// metalium_scaled_stack_abort if `tensor` is such a stack or a view of one, with the reason its layer has no fused step.
+[[noreturn]] void metalium_file_stack_abort(const ggml_tensor * stack, const char * why);
+// metalium_file_stack_abort if `tensor` is such a stack or a view of one, with the reason its layer has no fused step.
 void metalium_scaled_stack_guard(const ggml_tensor * tensor, const char * reader);
-void metalium_scaled_stack_refused(const ggml_tensor * stack, const char * why);
-// A failure of the fused step over stacks with scale factors that it has not run yet, with the text of the exception it stands for.
-struct metalium_scaled_stack_error : std::runtime_error {
+// The layer of a stack from the file has no fused step: kept for that reason, or a warning where other steps read the stack rightly.
+void metalium_file_stack_refused(const ggml_tensor * stack, const char * why);
+// A failure of the fused step over a layer of the file that no other program takes (scale factors, BFLOAT8_B tiles) and that has not
+// run yet, with the text of the exception it stands for.
+struct metalium_file_stack_error : std::runtime_error {
     const ggml_tensor * stack;
-    metalium_scaled_stack_error(const ggml_tensor * stack, const char * what) : std::runtime_error(what), stack(stack) {}
+    metalium_file_stack_error(const ggml_tensor * stack, const char * what) : std::runtime_error(what), stack(stack) {}
 };
 
 ttnn::Tensor reshape_tt_tensor_into_ggml(const ttnn::Tensor& tensor, const struct ggml_tensor * node);
@@ -1346,8 +1349,9 @@ bool ggml_metalium_gguf_linear_residual(ggml_backend_metalium_context * ctx, ggm
 ggml_metalium_store metalium_block_float_store(ggml_type type, bool dense_beside_expert_stacks = false);
 bool metalium_resident_leaf(const ggml_tensor * tensor);
 bool metalium_dense_beside_expert_stacks(const ggml_tensor * tensor);
-// A Q6_K expert stack held BFLOAT4_B for moe_compute (GGML_METALIUM_MOE_COMPUTE_EXPERTS_BF4).
-bool metalium_expert_stack_bf4(const ggml_tensor * tensor);
+// The store an expert stack has for moe_compute whatever its type's is: the experts file's, or BFLOAT4_B for Q6_K
+// (GGML_METALIUM_MOE_COMPUTE_EXPERTS_BF4); else nullopt.
+std::optional<ggml_metalium_store> metalium_expert_stack_store(const ggml_tensor * tensor);
 tt::tt_metal::DataType ggml2tt_type_for_tensor(
         const ggml_tensor * tensor, tt::ARCH arch);
 ggml_from_float_t metalium_from_float(ggml_type type);
