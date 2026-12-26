@@ -697,6 +697,20 @@ if(_ggml_metalium_feature_moe_compute_situ AND _ggml_metalium_feature_moe_comput
 endif()
 message(STATUS "moe_compute expert scale factors: ${_ggml_metalium_feature_moe_compute_expert_scales}")
 
+# moe_compute over BFLOAT8_B expert weights (MoEExpertRowsShape::weight_format): the 8-bit stacks of an experts file. Without
+# it a file that has them is refused.
+set(_tt_metal_moe_expert_rows
+    "${TT_METAL_SOURCE_ROOT}/ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_expert_rows.hpp")
+set(_ggml_metalium_feature_moe_compute_bfp8 false)
+if(_ggml_metalium_feature_moe_compute_situ AND _ggml_metalium_feature_moe_compute_gguf_dtypes AND EXISTS "${_tt_metal_moe_expert_rows}")
+    file(STRINGS "${_tt_metal_moe_expert_rows}" _tt_metal_moe_compute_bfp8 REGEX "weight_format")
+    if(_tt_metal_moe_compute_bfp8)
+        target_compile_definitions(ggml-metalium PRIVATE GGML_METALIUM_HAVE_MOE_COMPUTE_BFP8=1)
+        set(_ggml_metalium_feature_moe_compute_bfp8 true)
+    endif()
+endif()
+message(STATUS "moe_compute BFLOAT8_B expert weights: ${_ggml_metalium_feature_moe_compute_bfp8}")
+
 # ttnn's multi-core DRAM-sharded pipeline reading B in transposed tiles (the DRAM-sharded store's form): its compute kernel
 # takes IN1_TRANSPOSE_TILE. Without it the decode_matmul_pipeline path keeps the single-reader program.
 set(_tt_metal_dram_sharded_pipeline_compute

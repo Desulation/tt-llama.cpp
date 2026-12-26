@@ -13,6 +13,7 @@
 #include "moe-situ.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
@@ -838,10 +839,17 @@ constexpr bool GGML_METALIUM_MOE_COMPUTE_GGUF_LOWERED = true;
 constexpr bool GGML_METALIUM_MOE_COMPUTE_GGUF_LOWERED = false;
 #endif
 
-// Why the op does not read a matched FFN's expert stacks as they are held, or nullptr: BFLOAT4_B tiles, and on a SITU
+// Whether an experts file brought BFLOAT8_B stacks and this build's moe_compute reads such tiles
+// (GGML_METALIUM_HAVE_MOE_COMPUTE_BFP8): set when the file is opened, before any graph. A model whose types are held as
+// BFLOAT8_B without a file keeps its path.
+inline std::atomic<bool> ggml_metalium_moe_tiles8{false};
+
+// Why the op does not read a matched FFN's expert stacks as they are held, or nullptr: BFLOAT4_B tiles, with `tiles8` on a
+// SITU site without expert biases BFLOAT8_B tiles in all of them, and on a SITU
 // site of a build that takes them (`gguf_lowered`) Q4_K or Q5_0 records, of the gate and up only together with the down's
 // (the op's own rule). Records anywhere else are judged by their block-float rule, and the device refusal finds them.
-inline const char * ggml_metalium_moe_compute_store_refusal(const ggml_metalium_moe_ffn & site, bool gguf_lowered)
+inline const char * ggml_metalium_moe_compute_store_refusal(const ggml_metalium_moe_ffn & site, bool gguf_lowered,
+                                                            bool tiles8 = ggml_metalium_moe_tiles8)
 {
     if (site.situ && gguf_lowered && (site.gate_records || site.up_records || site.down_records)) {
         const auto taken = [](const std::optional<ggml_type> & records, ggml_metalium_store store) {
@@ -857,6 +865,10 @@ inline const char * ggml_metalium_moe_compute_store_refusal(const ggml_metalium_
         if (site.gate_records && !site.down_records) {
             return "gate/up as GGUF records needs the down stack as GGUF records";
         }
+        return nullptr;
+    }
+    if (tiles8 && site.situ && !site.has_bias && site.gate_store == ggml_metalium_store::bfloat8_b &&
+        site.up_store == ggml_metalium_store::bfloat8_b && site.down_store == ggml_metalium_store::bfloat8_b) {
         return nullptr;
     }
     if (site.gate_store != ggml_metalium_store::bfloat4_b || site.up_store != ggml_metalium_store::bfloat4_b ||

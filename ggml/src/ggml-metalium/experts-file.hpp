@@ -5,7 +5,7 @@
 // An experts file: expert stacks of one GGUF model as device tiles, optionally with two scale factors per expert.
 // A GGUF container (general.architecture "card-experts"); depends on ggml only. The layout:
 //   card_experts.version u32 1, .source and .model strings, and per covered stack one entry of .names, .formats
-//   ("BFLOAT4_B"), .fingerprints (u64: FNV-1a over the first MiB of the model's own tensor data) and three of .shapes
+//   ("BFLOAT4_B" or "BFLOAT8_B", one for a layer), .fingerprints (u64: FNV-1a over the first MiB of the model's own tensor data) and three of .shapes
 //   (i64: K inputs, N outputs, E experts)
 //   per stack a tensor of its name, I8 [tile bytes * N/32, K/32, E]: tile (e, k, n) in that order, rows are inputs
 //   blk.N.ffn_exps.scale, F32 [2, E]: per expert the factor of gate and up before the activation, then its output's

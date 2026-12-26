@@ -436,8 +436,10 @@ size_t metalium_alloc_bytes(const ggml_tensor * tensor, const std::array<int64_t
         : elements % held == 0 ? ggml_nbytes(tensor) / static_cast<size_t>(elements / held)
         : static_cast<size_t>((held * static_cast<int64_t>(ggml_type_size(tensor->type)) + block - 1) / block);
     if (ggml_metalium_block_float_type(tensor->type)) {
-        const ggml_metalium_store store = !dense_beside_expert_stacks && metalium_expert_stack_bf4(tensor)
-            ? ggml_metalium_store::bfloat4_b : metalium_block_float_store(tensor->type, dense_beside_expert_stacks);
+        const std::optional<ggml_metalium_store> expert_store =
+            dense_beside_expert_stacks ? std::nullopt : metalium_expert_stack_store(tensor);
+        const ggml_metalium_store store = expert_store ? *expert_store
+                                                       : metalium_block_float_store(tensor->type, dense_beside_expert_stacks);
         return ggml_metalium_block_float_alloc_size_bytes(ne.data(), store, ggml_bytes);
     }
     return ggml_bytes;
@@ -732,7 +734,8 @@ static ttnn::Tensor metalium_upload_file_stack(ttnn::MeshDevice * device, const 
 {
     using namespace tt::tt_metal;
     const TensorSpec spec(ttnn::Shape({1, (uint32_t) stack.experts, (uint32_t) stack.k, (uint32_t) stack.n}),
-                          TensorLayout(DataType::BFLOAT4_B, PageConfig(Layout::TILE), ttnn::DRAM_MEMORY_CONFIG));
+                          TensorLayout(stack.store == ggml_metalium_store::bfloat8_b ? DataType::BFLOAT8_B : DataType::BFLOAT4_B,
+                                       PageConfig(Layout::TILE), ttnn::DRAM_MEMORY_CONFIG));
     GGML_ASSERT(spec.compute_packed_buffer_size_bytes() == stack.bytes);
     std::vector<uint32_t> words(stack.bytes / sizeof(uint32_t));
     std::memcpy(words.data(), stack.tiles, stack.bytes);
@@ -1253,7 +1256,12 @@ void ggml_backend_metalium_buffer_set_tensor_impl(ggml_backend_buffer_t buffer,
         metalium_file_stack_check(tensor, *file_stack, data, size);
 #ifndef GGML_METALIUM_HAVE_MOE_COMPUTE_EXPERT_SCALES
         if(file_stack->scales != nullptr) {
-            metalium_scaled_stack_abort(tensor, "this build's tt-metal has no scale factors in moe_compute (expert_scales)");
+            metalium_file_stack_abort(tensor, "this build's tt-metal has no scale factors in moe_compute (expert_scales)");
+        }
+#endif
+#ifndef GGML_METALIUM_HAVE_MOE_COMPUTE_BFP8
+        if(file_stack->store == ggml_metalium_store::bfloat8_b) {
+            metalium_file_stack_abort(tensor, "this build's tt-metal has no 8-bit expert step (BFLOAT8_B weights in moe_compute)");
         }
 #endif
     }
